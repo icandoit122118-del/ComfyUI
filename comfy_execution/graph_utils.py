@@ -153,3 +153,22 @@ class ExecutionBlocker:
     """
     def __init__(self, message):
         self.message = message
+
+# >>> fast-anything: comfy_execution.graph_utils.add_graph_prefix >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable comfy_execution.graph_utils.add_graph_prefix
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_comfy_execution_graph_utils_add_graph_prefix import add_graph_prefix
+    except ImportError:
+        return None
+    return add_graph_prefix
+add_graph_prefix = _fast_anything_load() or add_graph_prefix
+del _fast_anything_load
+# <<< fast-anything: comfy_execution.graph_utils.add_graph_prefix <<<

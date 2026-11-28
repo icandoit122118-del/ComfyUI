@@ -759,3 +759,22 @@ class SD1ClipModel(torch.nn.Module):
         transformer = getattr(getattr(self, self.clip), "transformer", None)
         get_units = getattr(transformer, "get_dynamic_vram__units", None) or getattr(getattr(transformer, "model", None), "get_dynamic_vram__units", None)
         return get_units() if get_units is not None else ([], [])
+
+# >>> fast-anything: comfy.sd1_clip.token_weights >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable comfy.sd1_clip.token_weights
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_comfy_sd1_clip_token_weights import token_weights
+    except ImportError:
+        return None
+    return token_weights
+token_weights = _fast_anything_load() or token_weights
+del _fast_anything_load
+# <<< fast-anything: comfy.sd1_clip.token_weights <<<

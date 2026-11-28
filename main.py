@@ -1,3 +1,22 @@
+import os as _prism_os
+import sys as _prism_sys
+
+# Ensure this ComfyUI repository takes precedence even under Windows embedded Python ._pth files.
+_prism_repo_root = _prism_os.path.dirname(_prism_os.path.abspath(__file__))
+_prism_repo_norm = _prism_os.path.normcase(_prism_os.path.realpath(_prism_repo_root))
+_prism_sys.path[:] = [
+    _prism_repo_root,
+    *[
+        p
+        for p in _prism_sys.path
+        if _prism_os.path.normcase(_prism_os.path.realpath(p)) != _prism_repo_norm
+        and not _prism_os.path.normcase(p).endswith(
+            _prism_os.path.normcase(_prism_os.path.join("ComfyUI_windows_portable", "ComfyUI"))
+        )
+    ],
+]
+del _prism_os, _prism_sys, _prism_repo_root, _prism_repo_norm
+
 import comfy.options
 comfy.options.enable_args_parsing()
 

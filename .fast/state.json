@@ -1,0 +1,608 @@
+{
+  "version": 1,
+  "command": [
+    "D:\\AI\\ComfyUI_windows_portable\\python_embeded\\python.exe",
+    "-s",
+    "fast_anything_workload.py"
+  ],
+  "lang": "python",
+  "runtime": "D:\\AI\\ComfyUI_windows_portable\\python_embeded\\python.exe",
+  "base": ".",
+  "wall": 33.77109199999995,
+  "hotspots": [
+    {
+      "id": "comfy.model_detection.count_blocks",
+      "file": "comfy/model_detection.py",
+      "line": 10,
+      "end_line": 21,
+      "name": "count_blocks",
+      "qualname": "count_blocks",
+      "module": "comfy.model_detection",
+      "kind": "function",
+      "ncalls": 210,
+      "tottime": 1.2323478,
+      "cumtime": 3.626272,
+      "share": 0.10737799061990667,
+      "portability": 0.9,
+      "score": 0.096640191557916,
+      "blockers": [],
+      "warnings": [
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "state_dict_keys",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "prefix_string",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def count_blocks(state_dict_keys, prefix_string):\n    count = 0\n    while True:\n        c = False\n        for k in state_dict_keys:\n            if k.startswith(prefix_string.format(count)):\n                c = True\n                break\n        if c == False:\n            break\n        count += 1\n    return count",
+      "calls": [],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy.utils.unet_to_diffusers",
+      "file": "comfy/utils.py",
+      "line": 407,
+      "end_line": 471,
+      "name": "unet_to_diffusers",
+      "qualname": "unet_to_diffusers",
+      "module": "comfy.utils",
+      "kind": "function",
+      "ncalls": 250,
+      "tottime": 0.3811166,
+      "cumtime": 1.1064937,
+      "share": 0.032764522390925394,
+      "portability": 0.9,
+      "score": 0.029488070151832853,
+      "blockers": [],
+      "warnings": [
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "unet_config",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def unet_to_diffusers(unet_config):\n    if \"num_res_blocks\" not in unet_config:\n        return {}\n    num_res_blocks = unet_config[\"num_res_blocks\"]\n    channel_mult = unet_config[\"channel_mult\"]\n    transformer_depth = unet_config[\"transformer_depth\"][:]\n    transformer_depth_output = unet_config[\"transformer_depth_output\"][:]\n    num_blocks = len(channel_mult)\n\n    transformers_mid = unet_config.get(\"transformer_depth_middle\", None)\n\n    diffusers_unet_map = {}\n    for x in range(num_blocks):\n        n = 1 + (num_res_blocks[x] + 1) * x\n        for i in range(num_res_blocks[x]):\n            for b in UNET_MAP_RESNET:\n                diffusers_unet_map[\"down_blocks.{}.resnets.{}.{}\".format(x, i, UNET_MAP_RESNET[b])] = \"input_blocks.{}.0.{}\".format(n, b)\n            num_transformers = transformer_depth.pop(0)\n            if num_transformers > 0:\n                for b in UNET_MAP_ATTENTIONS:\n                    diffusers_unet_map[\"down_blocks.{}.attentions.{}.{}\".format(x, i, b)] = \"input_blocks.{}.1.{}\".format(n, b)\n                for t in range(num_transformers):\n                    for b in TRANSFORMER_BLOCKS:\n                        diffusers_unet_map[\"down_blocks.{}.attentions.{}.transformer_blocks.{}.{}\".format(x, i, t, b)] = \"input_blocks.{}.1.transformer_blocks.{}.{}\".format(n, t, b)\n            n += 1\n        for k in [\"weight\", \"bias\"]:\n            diffusers_unet_map[\"down_blocks.{}.downsamplers.0.conv.{}\".format(x, k)] = \"input_blocks.{}.0.op.{}\".format(n, k)\n\n    i = 0\n    for b in UNET_MAP_ATTENTIONS:\n        diffusers_unet_map[\"mid_block.attentions.{}.{}\".format(i, b)] = \"middle_block.1.{}\".format(b)\n    for t in range(transformers_mid):\n        for b in TRANSFORMER_BLOCKS:\n            diffusers_unet_map[\"mid_block.attentions.{}.transformer_blocks.{}.{}\".format(i, t, b)] = \"middle_block.1.transformer_blocks.{}.{}\".format(t, b)\n\n    for i, n in enumerate([0, 2]):\n        for b in UNET_MAP_RESNET:\n            diffusers_unet_map[\"mid_block.resnets.{}.{}\".format(i, UNET_MAP_RESNET[b])] = \"middle_block.{}.{}\".format(n, b)\n\n    num_res_blocks = list(reversed(num_res_blocks))\n    for x in range(num_blocks):\n        n = (num_res_blocks[x] + 1) * x\n        l = num_res_blocks[x] + 1\n        for i in range(l):\n            c = 0\n            for b in UNET_MAP_RESNET:\n                diffusers_unet_map[\"up_blocks.{}.resnets.{}.{}\".format(x, i, UNET_MAP_RESNET[b])] = \"output_blocks.{}.0.{}\".format(n, b)\n            c += 1\n            num_transformers = transformer_depth_output.pop()\n            if num_transformers > 0:\n                c += 1\n                for b in UNET_MAP_ATTENTIONS:\n                    diffusers_unet_map[\"up_blocks.{}.attentions.{}.{}\".format(x, i, b)] = \"output_blocks.{}.1.{}\".format(n, b)\n                for t in range(num_transformers):\n                    for b in TRANSFORMER_BLOCKS:\n                        diffusers_unet_map[\"up_blocks.{}.attentions.{}.transformer_blocks.{}.{}\".format(x, i, t, b)] = \"output_blocks.{}.1.transformer_blocks.{}.{}\".format(n, t, b)\n            if i == l - 1:\n                for k in [\"weight\", \"bias\"]:\n                    diffusers_unet_map[\"up_blocks.{}.upsamplers.0.conv.{}\".format(x, k)] = \"output_blocks.{}.{}.conv.{}\".format(n, c, k)\n            n += 1\n\n    for k in UNET_MAP_BASIC:\n        diffusers_unet_map[k[1]] = k[0]\n\n    return diffusers_unet_map",
+      "calls": [],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy.utils.string_to_seed",
+      "file": "comfy/utils.py",
+      "line": 1534,
+      "end_line": 1545,
+      "name": "string_to_seed",
+      "qualname": "string_to_seed",
+      "module": "comfy.utils",
+      "kind": "function",
+      "ncalls": 1600,
+      "tottime": 0.7067616,
+      "cumtime": 0.7962021,
+      "share": 0.023576439281264613,
+      "portability": 0.9,
+      "score": 0.021218795353138153,
+      "blockers": [],
+      "warnings": [
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "data",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def string_to_seed(data):\n    crc = 0xFFFFFFFF\n    for byte in data:\n        if isinstance(byte, str):\n            byte = ord(byte)\n        crc ^= byte\n        for _ in range(8):\n            if crc & 1:\n                crc = (crc >> 1) ^ 0xEDB88320\n            else:\n                crc >>= 1\n    return crc ^ 0xFFFFFFFF",
+      "calls": [],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy_execution.graph_utils.add_graph_prefix",
+      "file": "comfy_execution/graph_utils.py",
+      "line": 115,
+      "end_line": 138,
+      "name": "add_graph_prefix",
+      "qualname": "add_graph_prefix",
+      "module": "comfy_execution.graph_utils",
+      "kind": "function",
+      "ncalls": 350,
+      "tottime": 0.2513613,
+      "cumtime": 0.5541986,
+      "share": 0.01641044358293184,
+      "portability": 0.9,
+      "score": 0.014769399224638656,
+      "blockers": [],
+      "warnings": [
+        "calls is_link, they get ported together with it",
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "graph",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "outputs",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "prefix",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def add_graph_prefix(graph, outputs, prefix):\n    # Change the node IDs and any internal links\n    new_graph = {}\n    for node_id, node_info in graph.items():\n        # Make sure the added nodes have unique IDs\n        new_node_id = prefix + node_id\n        new_node = { \"class_type\": node_info[\"class_type\"], \"inputs\": {} }\n        for input_name, input_value in node_info.get(\"inputs\", {}).items():\n            if is_link(input_value):\n                new_node[\"inputs\"][input_name] = [prefix + input_value[0], input_value[1]]\n            else:\n                new_node[\"inputs\"][input_name] = input_value\n        new_graph[new_node_id] = new_node\n\n    # Change the node IDs in the outputs\n    new_outputs = []\n    for n in range(len(outputs)):\n        output = outputs[n]\n        if is_link(output):\n            new_outputs.append([prefix + output[0], output[1]])\n        else:\n            new_outputs.append(output)\n\n    return new_graph, tuple(new_outputs)",
+      "calls": [
+        "is_link"
+      ],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy_execution.validation._walk_graph",
+      "file": "comfy_execution/validation.py",
+      "line": 21,
+      "end_line": 34,
+      "name": "_walk_graph",
+      "qualname": "_walk_graph",
+      "module": "comfy_execution.validation",
+      "kind": "function",
+      "ncalls": 1800,
+      "tottime": 0.181941,
+      "cumtime": 0.33463360000000003,
+      "share": 0.009908877095238747,
+      "portability": 0.9,
+      "score": 0.008917989385714873,
+      "blockers": [],
+      "warnings": [
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "start_ids",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "edges",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "stop_at",
+          "annotation": null,
+          "default": "()",
+          "kwonly": false
+        },
+        {
+          "name": "return_stops",
+          "annotation": null,
+          "default": "False",
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def _walk_graph(start_ids, edges, stop_at=(), return_stops=False):\n    found = set()\n    stops = set()\n    pending = list(start_ids)\n    while pending:\n        node_id = pending.pop()\n        if node_id in found:\n            continue\n        found.add(node_id)\n        if node_id in stop_at:\n            stops.add(node_id)\n        else:\n            pending.extend(edges[node_id])\n    return stops if return_stops else found",
+      "calls": [],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy.sd1_clip.token_weights",
+      "file": "comfy/sd1_clip.py",
+      "line": 349,
+      "end_line": 367,
+      "name": "token_weights",
+      "qualname": "token_weights",
+      "module": "comfy.sd1_clip",
+      "kind": "function",
+      "ncalls": 26100,
+      "tottime": 0.0826916,
+      "cumtime": 0.2778664,
+      "share": 0.008227936484849244,
+      "portability": 0.9,
+      "score": 0.00740514283636432,
+      "blockers": [],
+      "warnings": [
+        "calls parse_parentheses, they get ported together with it",
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "string",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "current_weight",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def token_weights(string, current_weight):\n    a = parse_parentheses(string)\n    out = []\n    for x in a:\n        weight = current_weight\n        if len(x) >= 2 and x[-1] == ')' and x[0] == '(':\n            x = x[1:-1]\n            xx = x.rfind(\":\")\n            weight *= 1.1\n            if xx > 0:\n                try:\n                    weight = float(x[xx+1:])\n                    x = x[:xx]\n                except:\n                    pass\n            out += token_weights(x, weight)\n        else:\n            out += [(x, current_weight)]\n    return out",
+      "calls": [
+        "parse_parentheses"
+      ],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy.model_management.get_total_memory",
+      "file": "comfy/model_management.py",
+      "line": 297,
+      "end_line": 333,
+      "name": "get_total_memory",
+      "qualname": "get_total_memory",
+      "module": "comfy.model_management",
+      "kind": "function",
+      "ncalls": 2,
+      "tottime": 0.0000293,
+      "cumtime": 0.5477057000000001,
+      "share": 0.016218181514533223,
+      "portability": 0.36000000000000004,
+      "score": 0.005838545345231961,
+      "blockers": [],
+      "warnings": [
+        "already uses torch, less to gain",
+        "calls get_torch_device, is_ascend_npu, is_intel_xpu, they get ported together with it",
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "dev",
+          "annotation": null,
+          "default": "None",
+          "kwonly": false
+        },
+        {
+          "name": "torch_total_too",
+          "annotation": null,
+          "default": "False",
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def get_total_memory(dev=None, torch_total_too=False):\n    if dev is None:\n        dev = get_torch_device()\n\n    if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):\n        mem_total = comfy.system_memory.virtual_memory_total()\n        mem_total_torch = mem_total\n    else:\n        if is_intel_xpu():\n            stats = torch.xpu.memory_stats(dev)\n            mem_reserved = stats['reserved_bytes.all.current']\n            mem_total_xpu = torch.xpu.get_device_properties(dev).total_memory\n            mem_total_torch = mem_reserved\n            mem_total = mem_total_xpu\n        elif is_ascend_npu():\n            stats = torch.npu.memory_stats(dev)\n            mem_reserved = stats['reserved_bytes.all.current']\n            _, mem_total_npu = torch.npu.mem_get_info(dev)\n            mem_total_torch = mem_reserved\n            mem_total = mem_total_npu\n        elif is_mlu():\n            stats = torch.mlu.memory_stats(dev)\n            mem_reserved = stats['reserved_bytes.all.current']\n            _, mem_total_mlu = torch.mlu.mem_get_info(dev)\n            mem_total_torch = mem_reserved\n            mem_total = mem_total_mlu\n        else:\n            stats = torch.cuda.memory_stats(dev)\n            mem_reserved = stats['reserved_bytes.all.current']\n            _, mem_total_cuda = torch.cuda.mem_get_info(dev)\n            mem_total_torch = mem_reserved\n            mem_total = mem_total_cuda\n\n    if torch_total_too:\n        return (mem_total, mem_total_torch)\n    else:\n        return mem_total",
+      "calls": [
+        "get_torch_device",
+        "is_ascend_npu",
+        "is_intel_xpu",
+        "is_mlu"
+      ],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "folder_paths.filter_files_extensions",
+      "file": "folder_paths.py",
+      "line": 445,
+      "end_line": 446,
+      "name": "filter_files_extensions",
+      "qualname": "filter_files_extensions",
+      "module": "folder_paths",
+      "kind": "function",
+      "ncalls": 180,
+      "tottime": 0.0965027,
+      "cumtime": 2.1755832,
+      "share": 0.06442146436958578,
+      "portability": 0.0,
+      "score": 0.0,
+      "blockers": [
+        "does I/O: os.path.splitext"
+      ],
+      "warnings": [],
+      "params": [
+        {
+          "name": "files",
+          "annotation": "Collection[str]",
+          "default": null,
+          "kwonly": false
+        },
+        {
+          "name": "extensions",
+          "annotation": "Collection[str]",
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": "list[str]",
+      "source": "def filter_files_extensions(files: Collection[str], extensions: Collection[str]) -> list[str]:\n    return sorted(list(filter(lambda a: os.path.splitext(a)[-1].lower() in extensions or len(extensions) == 0, files)))",
+      "calls": [],
+      "covered_by": null,
+      "owner": null,
+      "records": {}
+    },
+    {
+      "id": "comfy_execution.graph_utils.is_link",
+      "file": "comfy_execution/graph_utils.py",
+      "line": 1,
+      "end_line": 10,
+      "name": "is_link",
+      "qualname": "is_link",
+      "module": "comfy_execution.graph_utils",
+      "kind": "function",
+      "ncalls": 345450,
+      "tottime": 0.17286220000000002,
+      "cumtime": 0.2802159,
+      "share": 0.00829750782118625,
+      "portability": 0.9,
+      "score": 0.0,
+      "blockers": [],
+      "warnings": [
+        "missing type hints, types are inferred from recorded calls"
+      ],
+      "params": [
+        {
+          "name": "obj",
+          "annotation": null,
+          "default": null,
+          "kwonly": false
+        }
+      ],
+      "returns": null,
+      "source": "def is_link(obj):\n    if not isinstance(obj, list):\n        return False\n    if len(obj) != 2:\n        return False\n    if not isinstance(obj[0], str):\n        return False\n    if not isinstance(obj[1], int) and not isinstance(obj[1], float):\n        return False\n    return True",
+      "calls": [],
+      "covered_by": "comfy_execution.graph_utils.add_graph_prefix",
+      "owner": null,
+      "records": {}
+    }
+  ],
+  "ports": {
+    "comfy.model_detection.count_blocks": {
+      "id": "comfy.model_detection.count_blocks",
+      "file": "comfy/model_detection.py",
+      "module": "comfy.model_detection",
+      "func": "count_blocks",
+      "ext": "fa_comfy_model_detection_count_blocks",
+      "crate_dir": ".fast/ports/comfy.model_detection.count_blocks",
+      "recorded": 25,
+      "calls_seen": 210,
+      "verify": null,
+      "enabled": false,
+      "lang": "python",
+      "owner": null,
+      "line": 10,
+      "sources": [
+        "def count_blocks(state_dict_keys, prefix_string):\n    count = 0\n    while True:\n        c = False\n        for k in state_dict_keys:\n            if k.startswith(prefix_string.format(count)):\n                c = True\n                break\n        if c == False:\n            break\n        count += 1\n    return count"
+      ]
+    },
+    "comfy.sd1_clip.token_weights": {
+      "id": "comfy.sd1_clip.token_weights",
+      "file": "comfy/sd1_clip.py",
+      "module": "comfy.sd1_clip",
+      "func": "token_weights",
+      "ext": "fa_comfy_sd1_clip_token_weights",
+      "crate_dir": ".fast/ports/comfy.sd1_clip.token_weights",
+      "recorded": 120,
+      "calls_seen": 26100,
+      "verify": {
+        "built": true,
+        "build_log": null,
+        "total": 420,
+        "derived": 300,
+        "edges": 100,
+        "passed": 420,
+        "failed": 0,
+        "failures": [],
+        "micro": {
+          "original_ns": 4958.3333331308195,
+          "rust_ns": 389.16666653676657,
+          "speedup": 12.740899361334124
+        },
+        "lang": "python",
+        "source_hash": "4882fc13b7f446b3"
+      },
+      "enabled": true,
+      "lang": "python",
+      "owner": null,
+      "line": 349,
+      "sources": [
+        "def token_weights(string, current_weight):\n    a = parse_parentheses(string)\n    out = []\n    for x in a:\n        weight = current_weight\n        if len(x) >= 2 and x[-1] == ')' and x[0] == '(':\n            x = x[1:-1]\n            xx = x.rfind(\":\")\n            weight *= 1.1\n            if xx > 0:\n                try:\n                    weight = float(x[xx+1:])\n                    x = x[:xx]\n                except:\n                    pass\n            out += token_weights(x, weight)\n        else:\n            out += [(x, current_weight)]\n    return out"
+      ]
+    },
+    "comfy.utils.string_to_seed": {
+      "id": "comfy.utils.string_to_seed",
+      "file": "comfy/utils.py",
+      "module": "comfy.utils",
+      "func": "string_to_seed",
+      "ext": "fa_comfy_utils_string_to_seed",
+      "crate_dir": ".fast/ports/comfy.utils.string_to_seed",
+      "recorded": 50,
+      "calls_seen": 1600,
+      "verify": {
+        "built": true,
+        "build_log": null,
+        "total": 270,
+        "derived": 220,
+        "edges": 20,
+        "passed": 270,
+        "failed": 0,
+        "failures": [],
+        "micro": {
+          "original_ns": 149066.00000358594,
+          "rust_ns": 475.9999956149841,
+          "speedup": 313.1638684386859
+        },
+        "lang": "python",
+        "source_hash": "4ed315645cd1b8ee"
+      },
+      "enabled": true,
+      "lang": "python",
+      "owner": null,
+      "line": 1534,
+      "sources": [
+        "def string_to_seed(data):\n    crc = 0xFFFFFFFF\n    for byte in data:\n        if isinstance(byte, str):\n            byte = ord(byte)\n        crc ^= byte\n        for _ in range(8):\n            if crc & 1:\n                crc = (crc >> 1) ^ 0xEDB88320\n            else:\n                crc >>= 1\n    return crc ^ 0xFFFFFFFF"
+      ]
+    },
+    "comfy.utils.unet_to_diffusers": {
+      "id": "comfy.utils.unet_to_diffusers",
+      "file": "comfy/utils.py",
+      "module": "comfy.utils",
+      "func": "unet_to_diffusers",
+      "ext": "fa_comfy_utils_unet_to_diffusers",
+      "crate_dir": ".fast/ports/comfy.utils.unet_to_diffusers",
+      "recorded": 50,
+      "calls_seen": 250,
+      "verify": {
+        "built": true,
+        "build_log": null,
+        "total": 50,
+        "derived": 0,
+        "edges": 0,
+        "passed": 50,
+        "failed": 0,
+        "failures": [],
+        "micro": {
+          "original_ns": 1111484.000002747,
+          "rust_ns": 335488.0000006233,
+          "speedup": 3.3130365318601025
+        },
+        "lang": "python",
+        "source_hash": "bc33137eda3b166a"
+      },
+      "enabled": true,
+      "lang": "python",
+      "owner": null,
+      "line": 407,
+      "sources": [
+        "def unet_to_diffusers(unet_config):\n    if \"num_res_blocks\" not in unet_config:\n        return {}\n    num_res_blocks = unet_config[\"num_res_blocks\"]\n    channel_mult = unet_config[\"channel_mult\"]\n    transformer_depth = unet_config[\"transformer_depth\"][:]\n    transformer_depth_output = unet_config[\"transformer_depth_output\"][:]\n    num_blocks = len(channel_mult)\n\n    transformers_mid = unet_config.get(\"transformer_depth_middle\", None)\n\n    diffusers_unet_map = {}\n    for x in range(num_blocks):\n        n = 1 + (num_res_blocks[x] + 1) * x\n        for i in range(num_res_blocks[x]):\n            for b in UNET_MAP_RESNET:\n                diffusers_unet_map[\"down_blocks.{}.resnets.{}.{}\".format(x, i, UNET_MAP_RESNET[b])] = \"input_blocks.{}.0.{}\".format(n, b)\n            num_transformers = transformer_depth.pop(0)\n            if num_transformers > 0:\n                for b in UNET_MAP_ATTENTIONS:\n                    diffusers_unet_map[\"down_blocks.{}.attentions.{}.{}\".format(x, i, b)] = \"input_blocks.{}.1.{}\".format(n, b)\n                for t in range(num_transformers):\n                    for b in TRANSFORMER_BLOCKS:\n                        diffusers_unet_map[\"down_blocks.{}.attentions.{}.transformer_blocks.{}.{}\".format(x, i, t, b)] = \"input_blocks.{}.1.transformer_blocks.{}.{}\".format(n, t, b)\n            n += 1\n        for k in [\"weight\", \"bias\"]:\n            diffusers_unet_map[\"down_blocks.{}.downsamplers.0.conv.{}\".format(x, k)] = \"input_blocks.{}.0.op.{}\".format(n, k)\n\n    i = 0\n    for b in UNET_MAP_ATTENTIONS:\n        diffusers_unet_map[\"mid_block.attentions.{}.{}\".format(i, b)] = \"middle_block.1.{}\".format(b)\n    for t in range(transformers_mid):\n        for b in TRANSFORMER_BLOCKS:\n            diffusers_unet_map[\"mid_block.attentions.{}.transformer_blocks.{}.{}\".format(i, t, b)] = \"middle_block.1.transformer_blocks.{}.{}\".format(t, b)\n\n    for i, n in enumerate([0, 2]):\n        for b in UNET_MAP_RESNET:\n            diffusers_unet_map[\"mid_block.resnets.{}.{}\".format(i, UNET_MAP_RESNET[b])] = \"middle_block.{}.{}\".format(n, b)\n\n    num_res_blocks = list(reversed(num_res_blocks))\n    for x in range(num_blocks):\n        n = (num_res_blocks[x] + 1) * x\n        l = num_res_blocks[x] + 1\n        for i in range(l):\n            c = 0\n            for b in UNET_MAP_RESNET:\n                diffusers_unet_map[\"up_blocks.{}.resnets.{}.{}\".format(x, i, UNET_MAP_RESNET[b])] = \"output_blocks.{}.0.{}\".format(n, b)\n            c += 1\n            num_transformers = transformer_depth_output.pop()\n            if num_transformers > 0:\n                c += 1\n                for b in UNET_MAP_ATTENTIONS:\n                    diffusers_unet_map[\"up_blocks.{}.attentions.{}.{}\".format(x, i, b)] = \"output_blocks.{}.1.{}\".format(n, b)\n                for t in range(num_transformers):\n                    for b in TRANSFORMER_BLOCKS:\n                        diffusers_unet_map[\"up_blocks.{}.attentions.{}.transformer_blocks.{}.{}\".format(x, i, t, b)] = \"output_blocks.{}.1.transformer_blocks.{}.{}\".format(n, t, b)\n            if i == l - 1:\n                for k in [\"weight\", \"bias\"]:\n                    diffusers_unet_map[\"up_blocks.{}.upsamplers.0.conv.{}\".format(x, k)] = \"output_blocks.{}.{}.conv.{}\".format(n, c, k)\n            n += 1\n\n    for k in UNET_MAP_BASIC:\n        diffusers_unet_map[k[1]] = k[0]\n\n    return diffusers_unet_map"
+      ]
+    },
+    "comfy_execution.graph_utils.add_graph_prefix": {
+      "id": "comfy_execution.graph_utils.add_graph_prefix",
+      "file": "comfy_execution/graph_utils.py",
+      "module": "comfy_execution.graph_utils",
+      "func": "add_graph_prefix",
+      "ext": "fa_comfy_execution_graph_utils_add_graph_prefix",
+      "crate_dir": ".fast/ports/comfy_execution.graph_utils.add_graph_prefix",
+      "recorded": 30,
+      "calls_seen": 350,
+      "verify": {
+        "built": true,
+        "build_log": null,
+        "total": 330,
+        "derived": 300,
+        "edges": 100,
+        "passed": 330,
+        "failed": 0,
+        "failures": [],
+        "micro": {
+          "original_ns": 247780.00000272488,
+          "rust_ns": 104583.33332887074,
+          "speedup": 2.369211155505635
+        },
+        "lang": "python",
+        "source_hash": "3a08de79c907efdd"
+      },
+      "enabled": true,
+      "lang": "python",
+      "owner": null,
+      "line": 115,
+      "sources": [
+        "def add_graph_prefix(graph, outputs, prefix):\n    # Change the node IDs and any internal links\n    new_graph = {}\n    for node_id, node_info in graph.items():\n        # Make sure the added nodes have unique IDs\n        new_node_id = prefix + node_id\n        new_node = { \"class_type\": node_info[\"class_type\"], \"inputs\": {} }\n        for input_name, input_value in node_info.get(\"inputs\", {}).items():\n            if is_link(input_value):\n                new_node[\"inputs\"][input_name] = [prefix + input_value[0], input_value[1]]\n            else:\n                new_node[\"inputs\"][input_name] = input_value\n        new_graph[new_node_id] = new_node\n\n    # Change the node IDs in the outputs\n    new_outputs = []\n    for n in range(len(outputs)):\n        output = outputs[n]\n        if is_link(output):\n            new_outputs.append([prefix + output[0], output[1]])\n        else:\n            new_outputs.append(output)\n\n    return new_graph, tuple(new_outputs)",
+        "def is_link(obj):\n    if not isinstance(obj, list):\n        return False\n    if len(obj) != 2:\n        return False\n    if not isinstance(obj[0], str):\n        return False\n    if not isinstance(obj[1], int) and not isinstance(obj[1], float):\n        return False\n    return True"
+      ]
+    },
+    "comfy_execution.validation._walk_graph": {
+      "id": "comfy_execution.validation._walk_graph",
+      "file": "comfy_execution/validation.py",
+      "module": "comfy_execution.validation",
+      "func": "_walk_graph",
+      "ext": "fa_comfy_execution_validation__walk_graph",
+      "crate_dir": ".fast/ports/comfy_execution.validation._walk_graph",
+      "recorded": 60,
+      "calls_seen": 1800,
+      "verify": {
+        "built": true,
+        "build_log": null,
+        "total": 73,
+        "derived": 13,
+        "edges": 7,
+        "passed": 73,
+        "failed": 0,
+        "failures": [],
+        "micro": {
+          "original_ns": 28968.33332973377,
+          "rust_ns": 41361.66666436718,
+          "speedup": 0.7003666840797258
+        },
+        "lang": "python",
+        "source_hash": "b73c820d29d0e04c"
+      },
+      "enabled": false,
+      "lang": "python",
+      "owner": null,
+      "line": 21,
+      "sources": [
+        "def _walk_graph(start_ids, edges, stop_at=(), return_stops=False):\n    found = set()\n    stops = set()\n    pending = list(start_ids)\n    while pending:\n        node_id = pending.pop()\n        if node_id in found:\n            continue\n        found.add(node_id)\n        if node_id in stop_at:\n            stops.add(node_id)\n        else:\n            pending.extend(edges[node_id])\n    return stops if return_stops else found"
+      ]
+    }
+  },
+  "bench": {
+    "lang": "python",
+    "command": [
+      "D:\\AI\\ComfyUI_windows_portable\\python_embeded\\python.exe",
+      "-s",
+      "fast_anything_workload.py"
+    ],
+    "runs": 1,
+    "ports": [
+      "comfy.sd1_clip.token_weights",
+      "comfy.utils.string_to_seed",
+      "comfy.utils.unet_to_diffusers",
+      "comfy_execution.graph_utils.add_graph_prefix"
+    ],
+    "before": {
+      "median": 17.5450306,
+      "mean": 17.5450306,
+      "min": 17.5450306,
+      "max": 17.5450306,
+      "stddev": 0.0
+    },
+    "after": {
+      "median": 12.964991,
+      "mean": 12.964991,
+      "min": 12.964991,
+      "max": 12.964991,
+      "stddev": 0.0
+    },
+    "speedup": 1.3532620732247327
+  }
+}

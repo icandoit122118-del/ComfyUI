@@ -1568,3 +1568,41 @@ def bit_reverse_range(index, bits):
         result = (result << 1) | (index & 1)
         index >>= 1
     return result
+
+# >>> fast-anything: comfy.utils.string_to_seed >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable comfy.utils.string_to_seed
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_comfy_utils_string_to_seed import string_to_seed
+    except ImportError:
+        return None
+    return string_to_seed
+string_to_seed = _fast_anything_load() or string_to_seed
+del _fast_anything_load
+# <<< fast-anything: comfy.utils.string_to_seed <<<
+
+# >>> fast-anything: comfy.utils.unet_to_diffusers >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable comfy.utils.unet_to_diffusers
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_comfy_utils_unet_to_diffusers import unet_to_diffusers
+    except ImportError:
+        return None
+    return unet_to_diffusers
+unet_to_diffusers = _fast_anything_load() or unet_to_diffusers
+del _fast_anything_load
+# <<< fast-anything: comfy.utils.unet_to_diffusers <<<
