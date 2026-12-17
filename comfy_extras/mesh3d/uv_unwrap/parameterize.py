@@ -319,7 +319,7 @@ def lscm_charts_batch(
         np.put_along_axis(cval, pin_cols, pin_vals, axis=1)
 
         # normal equations + batched solve; the fp64 dense algebra goes to the GPU when available
-        use_gpu = device is not None and device.type == "cuda"
+        use_gpu = device is not None and device.type == "cuda" and getattr(torch.version, "hip", None) is None
         if use_gpu:
             A_t = torch.from_numpy(A).to(device)
             At = A_t.transpose(1, 2)
