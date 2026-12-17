@@ -964,8 +964,9 @@ class ModelPatcher:
             self.pinned.remove(key)
 
     def unpin_all_weights(self):
-        for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
-            callback(self)
+        if CallbacksMP is not None:
+            for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+                callback(self)
         for key in list(self.pinned):
             self.unpin_weight(key)
 
@@ -1324,8 +1325,9 @@ class ModelPatcher:
         self.model_patches_to(self.offload_device)
         if unpatch_all:
             self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
-        for callback in self.get_all_callbacks(CallbacksMP.ON_DETACH):
-            callback(self, unpatch_all)
+        if CallbacksMP is not None:
+            for callback in self.get_all_callbacks(CallbacksMP.ON_DETACH):
+                callback(self, unpatch_all)
         return self.model
 
     def current_loaded_device(self):
@@ -1340,8 +1342,9 @@ class ModelPatcher:
         self.clean_hooks()
         if hasattr(self.model, "current_patcher"):
             self.model.current_patcher = None
-        for callback in self.get_all_callbacks(CallbacksMP.ON_CLEANUP):
-            callback(self)
+        if CallbacksMP is not None:
+            for callback in self.get_all_callbacks(CallbacksMP.ON_CLEANUP):
+                callback(self)
 
     def add_callback(self, call_type: str, callback: Callable):
         self.add_callback_with_key(call_type, None, callback)
@@ -2191,8 +2194,9 @@ class ModelPatcherDynamic(ModelPatcher):
     def partially_unload_ram(self, ram_to_unload, subsets=[ "weights-fast", "patches-fast", "weights-loaded", "patches-loaded", "weights", "patches" ]):
         pin_state = self.model.dynamic_pins[self.load_device]
         if ram_to_unload > 0 and any(pin_state[subset][1] for subset in subsets):
-            for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
-                callback(self)
+            if CallbacksMP is not None:
+                for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+                    callback(self)
         freed = 0
         for subset in subsets:
             hostbuf, stack, stack_split, pinned_size, *_ = pin_state[subset]

@@ -932,6 +932,7 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
 
     if len(unloaded_model) > 0:
         soft_empty_cache()
+        _trim_host_memory()
     elif device is not None:
         if vram_state != VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
@@ -1068,6 +1069,7 @@ def cleanup_models_gc():
     if do_gc:
         gc.collect()
         soft_empty_cache()
+        _trim_host_memory()
 
         for i in range(len(current_loaded_models)):
             cur = current_loaded_models[i]
@@ -2244,8 +2246,29 @@ def synchronize():
     elif torch.cuda.is_available():
         torch.cuda.synchronize()
 
+_LIBC_MALLOC_TRIM = False
+
+def _trim_host_memory():
+    """Return freed glibc arena pages to the OS on Linux after unloading large CPU models."""
+    global _LIBC_MALLOC_TRIM
+    if sys.platform != "linux":
+        return
+    if _LIBC_MALLOC_TRIM is False:
+        try:
+            import ctypes
+            _LIBC_MALLOC_TRIM = ctypes.CDLL("libc.so.6").malloc_trim
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
 def soft_empty_cache(force=False):
     if cpu_mode():
+        if force:
+            _trim_host_memory()
         return
     global cpu_state
     if cpu_state == CPUState.MPS:
@@ -2261,6 +2284,8 @@ def soft_empty_cache(force=False):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
+    if force:
+        _trim_host_memory()
 
 def unload_all_models():
     for device in get_all_torch_devices():
