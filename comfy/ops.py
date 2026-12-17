@@ -1510,11 +1510,16 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
     if module.weight is None:
         return sd
     if isinstance(module.weight, QuantizedTensor):
-        sd.update(module.weight.state_dict(f"{prefix}weight"))
+        params = getattr(module.weight, "_params", None)
+        if getattr(params, "tiled", False) and module.weight._layout_cls == "TensorWiseINT8Layout":
+            qdata_rm, scale = quant_ops.TensorWiseINT8Layout.get_plain_tensors(module.weight)
+            sd[f"{prefix}weight"] = qdata_rm
+            sd[f"{prefix}weight_scale"] = scale
+        else:
+            sd.update(module.weight.state_dict(f"{prefix}weight"))
         quant_conf = {"format": module.quant_format}
         if getattr(module, '_full_precision_mm_config', False):
             quant_conf["full_precision_matrix_mult"] = True
-        params = getattr(module.weight, "_params", None)
         if module.quant_format == "int8_tensorwise" and getattr(params, "convrot", False):
             quant_conf["convrot"] = True
             quant_conf["convrot_groupsize"] = getattr(params, "convrot_groupsize", 256)

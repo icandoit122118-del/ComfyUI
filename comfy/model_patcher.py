@@ -27,6 +27,8 @@ import uuid
 import weakref
 from typing import Callable, Optional
 
+import dataclasses
+import os
 import torch
 import tqdm
 
@@ -926,6 +928,10 @@ class ModelPatcher:
         if key not in self.patches and not force_cast:
             return weight
 
+        if isinstance(weight, QuantizedTensor) and getattr(weight._params, "tiled", False):
+            weight = self._untile_int8_tensor(weight)
+            comfy.utils.set_attr_param(self.model, key, weight)
+
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
@@ -1020,12 +1026,70 @@ class ModelPatcher:
         return w is not None and w.dtype not in comfy.model_management.FLOAT8_TYPES
 
     def _non_dynamic_load_priority(self, n, m, module_mem):
-        # Load active transformer layers before large host-row-capable embeddings and auxiliary vision towers.
+        # Load active transformer layers before large host-row-capable embeddings,
+        # auxiliary vision towers, and timestep-independent text embedders.
         if self._is_host_row_embedding(n, m, module_mem):
             return 0
         if n == "visual" or n.startswith("visual.") or ".visual." in n:
             return 0
+        if n == "text_embedder" or n.startswith("text_embedder.") or ".text_embedder." in n:
+            return 0
         return 1
+
+    @staticmethod
+    def _untile_int8_tensor(weight):
+        params = getattr(weight, "_params", None)
+        if not isinstance(weight, QuantizedTensor) or not getattr(params, "tiled", False):
+            return weight
+        qdata = weight._qdata
+        n, k = qdata.shape
+        tiles = qdata.view(n // 256, k // 64, 256, 64)
+        groups = max(1, (16 << 20) // (256 * k))
+        for g in range(0, n // 256, groups):
+            src = tiles[g:g + groups].clone()
+            tiles[g:g + groups].view(-1, 256, k // 64, 64).copy_(src.transpose(1, 2))
+        return QuantizedTensor(qdata, weight._layout_cls, dataclasses.replace(params, tiled=False))
+
+    @classmethod
+    def _untile_resident_int8_module(cls, m):
+        w = getattr(m, "weight", None)
+        if isinstance(w, QuantizedTensor) and getattr(w._params, "tiled", False):
+            m.weight = torch.nn.Parameter(cls._untile_int8_tensor(w), requires_grad=False)
+
+    def _optimize_resident_modules(self, device_to):
+        if not comfy.model_management.is_device_cuda(device_to):
+            return
+        if (not comfy.model_management.is_amd()
+                or os.environ.get("COMFY_DISABLE_HIP_INT8_TILED") == "1"
+                or not hasattr(self.model, "diffusion_model")):
+            return
+        for m in self.model.modules():
+            if not isinstance(m, comfy.ops.MixedPrecisionOp):
+                continue
+            if (getattr(m, "comfy_gemv_optimized", False)
+                    or getattr(m, "_full_precision_mm", False)
+                    or getattr(m, "comfy_force_forward", False)
+                    or len(getattr(m, "weight_function", ())) > 0):
+                continue
+            w = getattr(m, "weight", None)
+            if (isinstance(w, QuantizedTensor)
+                    and w._layout_cls == "TensorWiseINT8Layout"
+                    and not getattr(w._params, "tiled", False)
+                    and w._qdata.is_cuda and w._qdata.device == device_to
+                    and w._qdata.is_contiguous()
+                    and w._qdata.ndim == 2 and w._qdata.shape[0] <= 4096):
+                opt = w.optimize_for_gemm(w._qdata.view(torch.uint8).reshape(-1))
+                if getattr(opt._params, "tiled", False):
+                    m.weight = torch.nn.Parameter(opt, requires_grad=False)
+
+    def _clear_resident_modules(self, untile=True, clear_caches=True):
+        for m in self.model.modules():
+            if clear_caches:
+                clr_cache = getattr(m, "clear_text_embedder_cache", None)
+                if clr_cache is not None:
+                    clr_cache()
+            if untile:
+                self._untile_resident_int8_module(m)
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         with self.use_ejected():
@@ -1039,7 +1103,7 @@ class ModelPatcher:
             load_completely = []
             offloaded = []
             offload_buffer = 0
-            loading.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0]), reverse=True)
+            loading.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0], x[1], x[2]), reverse=True)
             for i, x in enumerate(loading):
                 module_offload_mem, module_mem, n, m, params = x
 
@@ -1125,13 +1189,16 @@ class ModelPatcher:
                     if m.comfy_patched_weights == True:
                         continue
 
+                patched = False
                 for param, param_value in params.items():
                     if hasattr(m, "comfy_cast_weights") and getattr(param_value, "is_meta", False):
                         comfy.ops.disable_weight_init._zero_init_parameter(m, param)
                     key = key_param_name_to_key(n, param)
                     self.unpin_weight(key)
+                    if key in self.patches:
+                        patched = True
                     self.patch_weight_to_device(key, device_to=device_to)
-                if comfy.model_management.is_device_cuda(device_to):
+                if patched and comfy.model_management.is_device_cuda(device_to):
                     torch.cuda.synchronize()
 
                 logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
@@ -1156,6 +1223,10 @@ class ModelPatcher:
                 if full_load:
                     self.model.to(device_to)
                     mem_counter = self.model_size()
+
+            if self.model.current_weight_patches_uuid != self.patches_uuid:
+                self._clear_resident_modules(untile=False, clear_caches=True)
+            self._optimize_resident_modules(device_to)
 
             self.model.lowvram_patch_counter += patch_counter
             self.model.device = device_to
@@ -1190,6 +1261,7 @@ class ModelPatcher:
         if unpatch_weights:
             self.unpatch_hooks()
             self.unpin_all_weights()
+            self._clear_resident_modules(untile=True)
             if self.model.model_lowvram:
                 for m in self.model.modules():
                     move_weight_functions(m, device_to)
@@ -1232,7 +1304,7 @@ class ModelPatcher:
             memory_freed = 0
             patch_counter = 0
             unload_list = self._load_list()
-            unload_list.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0]))
+            unload_list.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0], x[1], x[2]))
 
             offload_buffer = self.model.model_offload_buffer_memory
             if len(unload_list) > 0:
@@ -1271,6 +1343,7 @@ class ModelPatcher:
                     bias_key = "{}.bias".format(n)
                     if move_weight:
                         cast_weight = self.force_cast_weights
+                        self._untile_resident_int8_module(m)
                         m.to(device_to)
                         module_mem += move_weight_functions(m, device_to)
                         if lowvram_possible:

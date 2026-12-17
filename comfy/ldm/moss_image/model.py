@@ -1,3 +1,4 @@
+import os
 import torch
 from torch import nn
 
@@ -170,6 +171,46 @@ class MOSSImage(nn.Module):
         self.final_norm_video = operations.RMSNorm(dim, eps=1e-6, dtype=dtype, device=device)
         self.final_linear_video = operations.Linear(dim, latent_channels, bias=False, dtype=dtype, device=device)
         self.video_head_modulation = operations.Linear(dim, 2 * dim, dtype=dtype, device=device)
+        self._text_embed_cache = []
+
+    def clear_text_embedder_cache(self):
+        self._text_embed_cache.clear()
+
+    def _run_text_embedder(self, context, text_pe, transformer_options, text_mask):
+        # text_embedder (456 MiB BF16) is timestep-independent; cache up to 2 exact entries (cond/uncond)
+        # across denoising steps so offloaded text_embedder weights transfer at most once per generation.
+        if (comfy.model_management.in_training
+                or os.environ.get("COMFY_DISABLE_MOSS_TEXT_CACHE") == "1"
+                or transformer_options.get("patches_replace")
+                or transformer_options.get("patches")
+                or any(
+                    getattr(m, "weight_function", ()) or getattr(m, "bias_function", ()) or "forward" in m.__dict__
+                    for m in self.text_embedder.modules()
+                )):
+            return self.text_embedder(context, text_pe, transformer_options, text_mask)
+
+        for idx, (c_ctx, c_pe, c_mask, c_out) in enumerate(self._text_embed_cache):
+            if (c_ctx.shape == context.shape and c_ctx.dtype == context.dtype and c_ctx.device == context.device
+                    and c_pe.shape == text_pe.shape and c_pe.dtype == text_pe.dtype and c_pe.device == text_pe.device
+                    and (c_mask is None) == (text_mask is None)
+                    and torch.equal(c_ctx, context)
+                    and torch.equal(c_pe, text_pe)
+                    and (c_mask is None or (c_mask.shape == text_mask.shape and c_mask.dtype == text_mask.dtype and torch.equal(c_mask, text_mask)))):
+                if idx != 0:
+                    self._text_embed_cache.insert(0, self._text_embed_cache.pop(idx))
+                return c_out
+
+        out = self.text_embedder(context, text_pe, transformer_options, text_mask)
+        entry = (
+            context.detach().clone(),
+            text_pe.detach().clone(),
+            None if text_mask is None else text_mask.detach().clone(),
+            out.detach(),
+        )
+        self._text_embed_cache.insert(0, entry)
+        if len(self._text_embed_cache) > 2:
+            self._text_embed_cache.pop()
+        return out
 
     def rope(self, h, w, text_len, device, transformer_options={}, ref_shapes=(), f_offset=0):
         # (r, f, h, w): the image sits after the text on f, its rows and columns centered; reference i on r = i + 1, f = 0
@@ -248,7 +289,7 @@ class MOSSImage(nn.Module):
             text_mask = context_attention_bias[:, None, None]
             mask = torch.nn.functional.pad(context_attention_bias, (H * W, sum(r.shape[-2] * r.shape[-1] for r in refs) + (0 if ref_kv is None else ref_kv.shape[3])))[:, None, None]
 
-        txt = self.text_embedder(context, pe[:, H * W:H * W + text_len], transformer_options, text_mask)
+        txt = self._run_text_embedder(context, pe[:, H * W:H * W + text_len], transformer_options, text_mask)
         # allocated outside the memory compiler region, the blocks update it in place
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
         del txt, refs
