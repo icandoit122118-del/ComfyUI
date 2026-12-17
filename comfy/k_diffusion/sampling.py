@@ -1,7 +1,6 @@
 import math
 from functools import partial
 
-from scipy import integrate
 import torch
 from torch import nn
 import torchsde
@@ -416,6 +415,7 @@ def linear_multistep_coeff(order, t, i, j):
                 continue
             prod *= (tau - t[i - k]) / (t[i - j] - t[i - k])
         return prod
+    from scipy import integrate
     return integrate.quad(fn, t[i], t[i + 1], epsrel=1e-4)[0]
 
 

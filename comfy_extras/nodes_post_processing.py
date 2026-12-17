@@ -6,7 +6,6 @@ from PIL import Image
 import math
 from enum import Enum
 from typing import TypedDict, Literal
-import kornia
 
 import comfy.utils
 import comfy.model_management
@@ -727,6 +726,7 @@ class ColorTransfer(io.ComfyNode):
 
     @staticmethod
     def _to_lab(images, i, device):
+        import kornia
         return kornia.color.rgb_to_lab(
             images[i:i+1].to(device, dtype=torch.float32).permute(0, 3, 1, 2))
 
@@ -917,6 +917,7 @@ class ColorTransfer(io.ComfyNode):
                 out[i, ..., :3] = result.permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
                 pbar.update(1)
         else:
+            import kornia
             transform = cls._build_lab_transform(image_target, image_ref, device, stats_mode, target_index, is_reinhard=method == "reinhard_lab")
 
             for i in range(B):

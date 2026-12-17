@@ -8,20 +8,11 @@ import comfy.utils
 import comfy.model_management
 from server import PromptServer
 from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_simplify, qem_cluster_decimate, _compute_vertex_normals, _connected_labels, _kitchen_op
-from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc, _point_tri_closest
 from comfy_extras.nodes_save_3d import get_mesh_batch_item, pack_variable_mesh_batch
 from comfy_extras.nodes_camera import camera_list, _xyz
-from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
-from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
-from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
-from comfy_extras.mesh3d.uv_unwrap import pack as _uv_pack
 import logging
 import time
 from tqdm import tqdm
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
-import scipy.ndimage as ndi
 
 
 def _mesh_face_count(mesh):
@@ -53,6 +44,7 @@ def paint_mesh_with_voxels(mesh, voxel_coords, voxel_colors, resolution):
     voxel_pos_np = voxel_pos.cpu().numpy()
     verts_np = verts.cpu().numpy()
 
+    from scipy.spatial import cKDTree
     tree = cKDTree(voxel_pos_np)
     _, nearest_idx_np = tree.query(verts_np, k=1, workers=-1)
 
@@ -434,6 +426,7 @@ def _sample_voxel_attrs_per_texel(position_map, mask, voxel_coords, voxel_colors
             origin = np.array([-0.5, -0.5, -0.5], dtype=np.float32)
             voxel_size = 1.0 / float(resolution)
             voxel_pos = (coords_np.astype(np.float32) + 0.5) * voxel_size + origin
+            from scipy.spatial import cKDTree
             tree = cKDTree(voxel_pos)
             _, nearest_idx = tree.query(query[~found], k=1, workers=-1)
             vals[~found] = color_np[nearest_idx]
@@ -595,6 +588,7 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
     if "ck" in bvh:
         _, bestp, bestf = bvh["closest_point"](bvh["ck"], Q.contiguous())
         return (bestp, bestf) if return_face else bestp
+    from comfy_extras.mesh3d.postprocess.remesh import _point_tri_closest
     dev = Q.device
     N = Q.shape[0]
     LEAF = bvh['LEAF']
@@ -695,6 +689,7 @@ def _back_project_positions(position_map, mask, ref_v, ref_f, max_query_res=1024
     closest = _closest_points_on_mesh_bvh(query, tri, bvh).cpu().numpy().astype(np.float32)
     del query, tri, bvh
     corr_lo[mask_lo] = closest - pos_lo[mask_lo].astype(np.float32)
+    import scipy.ndimage as ndi
     inds = ndi.distance_transform_edt(~mask_lo, return_distances=False, return_indices=True)
     corr_lo = corr_lo[tuple(inds)]                                # extrapolate into gutter (nearest)
     corr = torch.nn.functional.interpolate(
@@ -2887,6 +2882,7 @@ class RemeshMesh(IO.ComfyNode):
                 # crossings in udf and sdf, and mid-cell its symmetric shell leaves the solid cut empty
                 rs_center = rs_center + ((resolution / 2 - 0.25) % 1) * cell
 
+            from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc
             rv, rf, rc = remesh_narrow_band_dc(
                 vv, ff,
                 resolution=int(resolution),
@@ -2976,6 +2972,10 @@ def _uv_weld_vertices(v, f, weld_distance):
 def _uv_unwrap(positions, indices, segmenter, resolution, padding, weld_distance):
     """UV-unwrap a single mesh; returns (vmapping, indices, uvs); vmapping maps each output
     vertex to an input vertex (seam verts duplicated)."""
+    from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
+    from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
+    from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
+    from comfy_extras.mesh3d.uv_unwrap import pack as _uv_pack
     t_start = time.perf_counter()
     # phase-weighted node progress: weld/mesh 2%, segment 33%, extract 5%, param 25%, pack 33%
     pbar = comfy.utils.ProgressBar(1000)
@@ -3256,6 +3256,8 @@ def _uv_faces_to_chart_ids(indices: np.ndarray) -> np.ndarray:
     cols = fid[~first]
     if rows.size == 0:
         return np.arange(F, dtype=np.int64)
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
     adj = csr_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(F, F))
     _, labels = connected_components(adj, directed=False)
     return labels.astype(np.int64)

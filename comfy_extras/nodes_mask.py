@@ -1,5 +1,4 @@
 import numpy as np
-import scipy.ndimage
 import torch
 import comfy.utils
 import comfy.model_management
@@ -366,6 +365,7 @@ class GrowMask(IO.ComfyNode):
 
     @classmethod
     def execute(cls, mask, expand, tapered_corners) -> IO.NodeOutput:
+        import scipy.ndimage
         c = 0 if tapered_corners else 1
         kernel = np.array([[c, 1, c],
                            [1, 1, 1],

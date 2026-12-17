@@ -9,7 +9,6 @@ from typing import List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.special import expit
 from torch import Tensor, nn
 
 
@@ -275,6 +274,7 @@ def _blazeface_full_range_anchors() -> np.ndarray:
 def _decode_blazeface_full_range(regressors: np.ndarray, classificators: np.ndarray,
                                  score_thresh: float = _BF_MIN_SCORE) -> np.ndarray:
     """Same decode as short-range with 2304-anchor grid and box_scale=192."""
+    from scipy.special import expit
     scores = expit(np.clip(classificators[:, 0], -_BF_FR_SCORE_CLIP, _BF_FR_SCORE_CLIP))
     keep = scores >= score_thresh
     if not keep.any():
@@ -448,6 +448,7 @@ def _blazeface_anchors() -> np.ndarray:
 def _decode_blazeface(regressors: np.ndarray, classificators: np.ndarray,
                       score_thresh: float = _BF_MIN_SCORE) -> np.ndarray:
     """Decode (regs (896,16), cls (896,1)) → (N, 17) = [xyxy, kp0x..kp5y, score] in [0, 1]."""
+    from scipy.special import expit
     scores = expit(np.clip(classificators[:, 0], -_BF_SCORE_CLIP, _BF_SCORE_CLIP))
     keep = scores >= score_thresh
     if not keep.any():

@@ -3,7 +3,6 @@ from abc import ABC, abstractmethod
 from fractions import Fraction
 from typing import Optional, Union, IO
 import io
-import av
 from .._util import VideoContainer, VideoCodec, VideoComponents, normalize_crop_rect
 
 class VideoInput(ABC):
@@ -207,6 +206,7 @@ class VideoInput(ABC):
             Container format as string
         """
         # Default implementation - subclasses should override for better performance
+        import av
         source = self.get_stream_source()
         with av.open(source, mode="r") as container:
             return container.format.name

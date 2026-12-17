@@ -22,7 +22,6 @@ import comfy.context_windows
 import comfy.multigpu
 import comfy.utils
 from comfy.internal_logging import detail
-import scipy.stats
 import numpy
 
 
@@ -707,6 +706,7 @@ def normal_scheduler(model_sampling, steps, sgm=False, floor=False):
 def beta_scheduler(model_sampling, steps, alpha=0.6, beta=0.6):
     total_timesteps = (len(model_sampling.sigmas) - 1)
     ts = 1 - numpy.linspace(0, 1, steps, endpoint=False)
+    import scipy.stats
     ts = numpy.rint(scipy.stats.beta.ppf(ts, alpha, beta) * total_timesteps)
 
     sigs = []

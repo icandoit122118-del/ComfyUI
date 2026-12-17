@@ -13,10 +13,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from scipy.ndimage import convolve, map_coordinates
-from scipy.sparse import vstack, csr_array
-from scipy.sparse.linalg import lsmr
-
 
 def _icosahedron_directions() -> np.ndarray:
     """12 icosahedron-vertex directions (non-normalised, matching upstream's vertex order)."""
@@ -148,6 +144,7 @@ def split_panorama_image(image: torch.Tensor, extrinsics: np.ndarray, intrinsics
 
 def _poisson_equation(W: int, H: int, wrap_x: bool = False, wrap_y: bool = False):
     """Sparse Laplacian operator over the H x W grid."""
+    from scipy.sparse import csr_array
     grid_index = np.arange(H * W).reshape(H, W)
     grid_index = np.pad(grid_index, ((0, 0), (1, 1)), mode="wrap" if wrap_x else "edge")
     grid_index = np.pad(grid_index, ((1, 1), (0, 0)), mode="wrap" if wrap_y else "edge")
@@ -164,6 +161,7 @@ def _poisson_equation(W: int, H: int, wrap_x: bool = False, wrap_y: bool = False
 
 def _grad_equation(W: int, H: int, wrap_x: bool = False, wrap_y: bool = False):
     """Sparse forward-difference operator over the H x W grid."""
+    from scipy.sparse import csr_array
     grid_index = np.arange(W * H).reshape(H, W)
     if wrap_x:
         grid_index = np.pad(grid_index, ((0, 0), (0, 1)), mode="wrap")
@@ -192,6 +190,7 @@ def _grad_equation(W: int, H: int, wrap_x: bool = False, wrap_y: bool = False):
 
 def _scipy_remap_bilinear(img: np.ndarray, sample_pixels: np.ndarray, mode: str = "bilinear") -> np.ndarray:
     """Bilinear/nearest sampling at fractional pixel coords; out-of-range clamps to nearest border."""
+    from scipy.ndimage import map_coordinates
     H, W = img.shape[:2]
     yy = np.clip(sample_pixels[..., 1], 0, H - 1)
     xx = np.clip(sample_pixels[..., 0], 0, W - 1)
@@ -218,6 +217,9 @@ def merge_panorama_depth(width: int, height: int,
     for the full-resolution solve. Optional callbacks fire per view processed and around each
     lsmr solve so callers can drive a progress bar.
     """
+    from scipy.ndimage import convolve
+    from scipy.sparse import vstack
+    from scipy.sparse.linalg import lsmr
 
     if max(width, height) > 256:
         coarse_depth, _ = merge_panorama_depth(width // 2, height // 2,

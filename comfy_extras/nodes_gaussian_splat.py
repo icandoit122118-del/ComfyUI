@@ -11,15 +11,11 @@ from io import BytesIO
 import numpy as np
 import torch
 from typing_extensions import override
-from scipy.ndimage import map_coordinates, minimum as _ndi_minimum, maximum as _ndi_maximum
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 
 import comfy.model_management
 import comfy.utils
 from comfy_api.latest import ComfyExtension, IO, Types
 from comfy_extras.mesh3d.postprocess.qem_decimate import _compute_vertex_normals
-from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc
 from comfy_extras.nodes_camera import _lookat_camera_info, _mat_to_quat, _quat_mul, _quat_to_mat, _rotate_camera_info, camera_list
 from comfy_extras.nodes_mesh_postprocess import _build_triangle_bvh, _closest_points_on_mesh_bvh, _prepare_gpu_mesh_processing
 from comfy_extras.nodes_save_3d import pack_variable_mesh_batch
@@ -1216,6 +1212,9 @@ def _clean_components(verts, faces, min_verts, device=None):
     if device is not None and not comfy.model_management.is_device_cpu(device) and \
             comfy.model_management.get_free_memory(device) > 10 * faces.size * 8:   # peak ~8.4x faces bytes
         return _clean_components_gpu(verts, faces, min_verts, device)
+    from scipy.ndimage import minimum as _ndi_minimum, maximum as _ndi_maximum
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
     nv = len(verts)
     e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [0, 2]]], 0)
     ncomp, label = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(nv, nv)), directed=False)
@@ -1345,6 +1344,7 @@ def _taubin_smooth(verts, faces, iters, lam=0.5, mu=-0.53):
     # (the mu inflation pass cancels the lambda pass's volume loss). Uniform (umbrella) weights.
     if iters <= 0 or len(verts) == 0 or len(faces) == 0:
         return verts
+    from scipy.sparse import coo_matrix
     nv = len(verts)
     e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [0, 2]]], 0)
     e = np.concatenate([e, e[:, ::-1]], 0)  # symmetric adjacency
@@ -1467,6 +1467,7 @@ def _surfel_interior(xyz, scale, quat, opacity, verts, faces, res, voxel, origin
     # wall, joined to the outer one by any leak. That contour only picks inside/outside through a graph-cut solid; the
     # normals of the gaussians on it then go through a Poisson solve. Returns (fill (dx,dy,dz) in [0,1], 0.5 at the surface,
     # on the solve's device, normal field (dx,dy,dz,3) on the CPU), or None when no gaussian is on the solid.
+    from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc
     vt = torch.as_tensor(verts, device=device, dtype=torch.float32)
     ft = torch.as_tensor(faces, device=device, dtype=torch.int64)
     solid_v, solid_f, _ = remesh_narrow_band_dc(vt, ft, resolution=_SURFEL_SOLID_RES, qef=False, sign_mode="solid", fill=fill, drop_small_components=0.0,
@@ -1594,6 +1595,7 @@ def _gaussian_to_mesh(g: Types.SPLAT, i, res, kernel, taubin, level_bias, min_co
     if colour_gpu:
         col = _sample_vertex_colours_gpu(colvol_cpu, colnorm_cpu, verts, origin, voxel, device)
     else:
+        from scipy.ndimage import map_coordinates
         coords = ((verts - origin) / voxel).T  # (3, V) grid-index coords, matching volume axes
         num = np.stack([map_coordinates(colvol_np[..., c], coords, order=1, mode="nearest") for c in range(3)], -1)
         den = map_coordinates(colnorm_np, coords, order=1, mode="nearest")

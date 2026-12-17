@@ -10,11 +10,6 @@ import logging
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 
-import scipy.signal
-import scipy.ndimage
-import scipy.fft
-import scipy.sparse
-
 # Audio Processing Functions - Derived from librosa (https://github.com/librosa/librosa)
 # Copyright (c) 2013--2023, librosa development team.
 
@@ -56,6 +51,9 @@ def hz_to_mel(frequencies, htk=False):
 
 def compute_cqt(y, sr=22050, hop_length=512, fmin=None, n_bins=84, bins_per_octave=12, tuning=0.0):
     """Compute Constant-Q Transform (CQT) spectrogram."""
+    import scipy.signal
+    import scipy.fft
+    import scipy.sparse
 
     def _relative_bandwidth(freqs):
         bpo = np.empty_like(freqs)
@@ -245,6 +243,8 @@ def _localmax(S, axis=-2):
 def piptrack(y=None, sr=22050, S=None, n_fft=2048, hop_length=512,
              fmin=150.0, fmax=4000.0, threshold=0.1):
     """Pitch tracking on thresholded parabolically-interpolated STFT."""
+    import scipy.signal
+    import scipy.fft
 
     # Compute STFT if not provided
     if S is None:
@@ -354,6 +354,8 @@ def compute_chroma_cens(y, sr=22050, hop_length=512, n_chroma=12,
                        n_octaves=7, bins_per_octave=36,
                        win_len_smooth=41, norm=2):
     """Compute Chroma Energy Normalized Statistics (CENS) features."""
+    import scipy.signal
+    import scipy.ndimage
 
     tuning = estimate_tuning(y, sr, bins_per_octave=bins_per_octave)
 
@@ -426,6 +428,8 @@ def _create_mel_filterbank(sr, n_fft, n_mels=128, fmin=0.0, fmax=None):
 
 def _compute_mel_spectrogram(data, sr, n_fft=2048, hop_length=512, n_mels=128):
     """Compute mel spectrogram from audio signal."""
+    import scipy.signal
+    import scipy.fft
     fft_window = scipy.signal.get_window('hann', n_fft, fftbins=True)
     if len(fft_window) < n_fft:
         lpad = int((n_fft - len(fft_window)) // 2)
@@ -470,6 +474,8 @@ def quick_tempo_estimate(audio_np, sr, start_bpm=120.0, std_bpm=1.0, hop_length=
 
 def estimate_tempo_from_onset(onset_env, sr, hop_length, start_bpm=120.0, std_bpm=1.0, max_tempo=320.0):
     """Estimate tempo from onset strength envelope using autocorrelation tempogram."""
+    import scipy.signal
+    import scipy.fft
     if len(onset_env) < 20:
         return 120.0
 
@@ -568,6 +574,7 @@ def detect_onset_peaks(onset_env, sr=22050, hop_length=512, pre_max=0.03, post_m
 
 def track_beats(onset_env, tempo, sr, hop_length, tightness=100, trim=True):
     """Track beats using dynamic programming."""
+    import scipy.signal
 
     frame_rate = sr / hop_length
     frames_per_beat = np.round(frame_rate * 60.0 / tempo)
@@ -694,6 +701,7 @@ def compute_onset_envelope(mel_spec_db, n_fft=2048, hop_length=512):
 
 def compute_mfcc(mel_spec_db, n_mfcc=20):
     """Compute MFCC features from a log-mel spectrogram (dB)."""
+    import scipy.fft
     mfcc = scipy.fft.dct(mel_spec_db, axis=0, type=2, norm='ortho')[:n_mfcc].T
     return mfcc.astype(np.float32)
 

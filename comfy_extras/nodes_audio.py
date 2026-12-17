@@ -1,4 +1,3 @@
-import av
 import comfy.audio
 import torch
 import comfy.model_management
@@ -370,6 +369,7 @@ def f32_pcm(wav: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Unsupported wav dtype: {wav.dtype}")
 
 def load(filepath: str) -> tuple[torch.Tensor, int]:
+    import av
     with av.open(filepath) as af:
         if not af.streams.audio:
             raise ValueError("No audio stream found in the file.")

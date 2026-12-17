@@ -1,5 +1,4 @@
 import logging
-from spandrel import ModelLoader, ImageModelDescriptor
 from comfy import model_management
 import torch
 import comfy.utils
@@ -10,13 +9,21 @@ import comfy.model_management
 import comfy.model_patcher
 import comfy.storage
 
-try:
-    from spandrel_extra_arches import EXTRA_REGISTRY
-    from spandrel import MAIN_REGISTRY
-    MAIN_REGISTRY.add(*EXTRA_REGISTRY)
-    logging.info("Successfully imported spandrel_extra_arches: support for non commercial upscale models.")
-except:
-    pass
+_SPANDREL_INITIALIZED = False
+
+def _get_spandrel():
+    global _SPANDREL_INITIALIZED
+    from spandrel import ModelLoader, ImageModelDescriptor
+    if not _SPANDREL_INITIALIZED:
+        _SPANDREL_INITIALIZED = True
+        try:
+            from spandrel_extra_arches import EXTRA_REGISTRY
+            from spandrel import MAIN_REGISTRY
+            MAIN_REGISTRY.add(*EXTRA_REGISTRY)
+            logging.info("Successfully imported spandrel_extra_arches: support for non commercial upscale models.")
+        except:
+            pass
+    return ModelLoader, ImageModelDescriptor
 
 class UpscaleModelLoader(io.ComfyNode):
     @classmethod
@@ -35,6 +42,7 @@ class UpscaleModelLoader(io.ComfyNode):
 
     @classmethod
     def execute(cls, model_name) -> io.NodeOutput:
+        ModelLoader, ImageModelDescriptor = _get_spandrel()
         model_path = folder_paths.get_full_path_or_raise("upscale_models", model_name)
         sd = comfy.utils.load_torch_file(model_path, safe_load=True)
         if "module.layers.0.residual_group.blocks.0.norm1.weight" in sd:

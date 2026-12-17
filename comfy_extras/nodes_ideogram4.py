@@ -6,12 +6,9 @@ import math
 from io import BytesIO
 
 import numpy as np
-import scipy.ndimage
 import torch
 import torch.nn.functional as F
-from kornia.color import lab_to_rgb, rgb_to_lab
 from PIL import Image
-from kornia.filters import gaussian_blur2d
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 from utils.json_util import extract_first_json_object
@@ -149,6 +146,9 @@ class Ideogram46MagicPrompt(io.ComfyNode):
 
 
 def snapback(image, reference, mask, change_threshold, blur, feather, shade_match):
+    import scipy.ndimage
+    from kornia.color import lab_to_rgb, rgb_to_lab
+    from kornia.filters import gaussian_blur2d
     # Ideogram's diff snapback: [H, W, 3] images in 0..1, change_threshold on the 0..255 scale
     diff = (image - reference).abs().mean(-1)[None, None] * 255
     if blur > 0:

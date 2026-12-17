@@ -6,12 +6,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 
-try:
-    import cv2
-    _HAS_CV2 = True
-except ImportError:
-    from scipy import ndimage
-    _HAS_CV2 = False
+_HAS_CV2 = None
+_CV2_MOD = None
+_NDIMAGE_MOD = None
+
+
+def _get_cc_backend():
+    global _HAS_CV2, _CV2_MOD, _NDIMAGE_MOD
+    if _HAS_CV2 is None:
+        try:
+            import cv2 as _cv2
+            _CV2_MOD = _cv2
+            _HAS_CV2 = True
+        except ImportError:
+            from scipy import ndimage as _ndimage
+            _NDIMAGE_MOD = _ndimage
+            _HAS_CV2 = False
+    return _HAS_CV2, _CV2_MOD, _NDIMAGE_MOD
 
 import comfy.model_management
 from comfy.ldm.modules.attention import optimized_attention
@@ -96,10 +107,11 @@ def _nms_masks(masks, scores, thresh=0.5):
 
 def _get_connected_components(mask_bin):
     """Get connected component labels and areas. mask_bin: [B, 1, H, W] uint8."""
+    has_cv2, cv2, ndimage = _get_cc_backend()
     labels_list, areas_list = [], []
     for i in range(mask_bin.shape[0]):
         m = mask_bin[i, 0].cpu().numpy()
-        if _HAS_CV2:
+        if has_cv2:
             _, labeled, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
             areas = stats[labeled, cv2.CC_STAT_AREA].astype('int32')
         else:

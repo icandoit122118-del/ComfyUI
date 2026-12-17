@@ -28,7 +28,6 @@
 import math
 
 import numpy as np
-import scipy.signal
 import torch
 import torch.nn.functional as F
 
@@ -139,6 +138,7 @@ class _LFilter(torch.autograd.Function):
         ctx.a = a
         ctx.b = b
         # SciPy supplies the compiled IIR loop; audio nodes normally run on CPU.
+        import scipy.signal
         output = scipy.signal.lfilter(b, a, waveform.detach().cpu().numpy())
         return torch.from_numpy(output).to(waveform)
 

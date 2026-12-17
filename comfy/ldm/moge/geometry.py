@@ -7,8 +7,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from scipy.optimize import least_squares
-
 def normalized_view_plane_uv(width: int, height: int, aspect_ratio: Optional[float] = None,
                              dtype: Optional[torch.dtype] = None, device: Optional[torch.device] = None) -> torch.Tensor:
     """Normalized view-plane UV coordinates with corners at +/-(W, H)/diagonal."""
@@ -54,6 +52,7 @@ def depth_map_to_point_map(depth: torch.Tensor, intrinsics: torch.Tensor) -> tor
 def _solve_optimal_shift(uv: np.ndarray, xyz: np.ndarray,
                          focal: Optional[float] = None) -> Tuple[float, float]:
     """LM-solve for z-shift; when focal is None, also recovers the optimal focal."""
+    from scipy.optimize import least_squares
     uv = uv.reshape(-1, 2)
     xy = xyz[..., :2].reshape(-1, 2)
     z = xyz[..., 2].reshape(-1)
