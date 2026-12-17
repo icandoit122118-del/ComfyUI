@@ -875,6 +875,12 @@ class disable_weight_init:
             return None
 
         def forward_comfy_cast_weights(self, input, out_dtype=None):
+            if (len(self.weight_function) == 0 and self.weight.device.type == "cpu"
+                    and input.device.type != "cpu"
+                    and self.max_norm is None and not self.sparse
+                    and not isinstance(self.weight, QuantizedTensor)
+                    and self.weight.dtype not in comfy.model_management.FLOAT8_TYPES):
+                return self.host_rows(input, out_dtype=out_dtype)
             output_dtype = out_dtype
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:
                 out_dtype = None
@@ -1936,6 +1942,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 # Optimized path: lookup in fp8/int8, dequantize only the selected rows.
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
+                    # Offloaded INT8 table on CPU: gather only requested token rows instead of copying the full table over PCIe.
+                    if self.quant_format == "int8_tensorwise" and weight.device.type == "cpu" and input.device.type != "cpu":
+                        return self.host_rows(input, out_dtype=out_dtype)
                     with CastBiasWeightContext(self, device=input.device, dtype=weight.dtype, offloadable=True) as (qdata, _bias):
                         if isinstance(qdata, QuantizedTensor):
                             params = qdata._params

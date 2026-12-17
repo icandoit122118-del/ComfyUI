@@ -1007,6 +1007,26 @@ class ModelPatcher:
                 loading.append(sort_criteria + (module_mem, n, m, params))
         return loading
 
+    def _is_host_row_embedding(self, n, m, module_mem):
+        if module_mem < 64 * 1024 * 1024 or not isinstance(m, torch.nn.Embedding) or not hasattr(m, "host_rows"):
+            return False
+        if len(getattr(m, "weight_function", ())) > 0 or f"{n}.weight" in self.patches:
+            return False
+        if getattr(m, "max_norm", None) is not None or getattr(m, "sparse", False):
+            return False
+        w = getattr(m, "weight", None)
+        if isinstance(w, QuantizedTensor):
+            return getattr(m, "quant_format", None) == "int8_tensorwise"
+        return w is not None and w.dtype not in comfy.model_management.FLOAT8_TYPES
+
+    def _non_dynamic_load_priority(self, n, m, module_mem):
+        # Load active transformer layers before large host-row-capable embeddings and auxiliary vision towers.
+        if self._is_host_row_embedding(n, m, module_mem):
+            return 0
+        if n == "visual" or n.startswith("visual.") or ".visual." in n:
+            return 0
+        return 1
+
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         with self.use_ejected():
             self.unpatch_hooks()
@@ -1019,14 +1039,24 @@ class ModelPatcher:
             load_completely = []
             offloaded = []
             offload_buffer = 0
-            loading.sort(reverse=True)
+            loading.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0]), reverse=True)
             for i, x in enumerate(loading):
                 module_offload_mem, module_mem, n, m, params = x
 
                 lowvram_weight = False
 
-                potential_offload = max(offload_buffer, module_offload_mem + sum([ x1[1] for x1 in loading[i+1:i+1+comfy.model_management.NUM_STREAMS]]))
-                lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
+                is_host_embed = self._is_host_row_embedding(n, m, module_mem)
+                if is_host_embed and not full_load:
+                    # Offloaded host-row embeddings never copy the full table through the stream cast buffer.
+                    potential_offload = offload_buffer
+                    lowvram_fits = mem_counter + module_mem + offload_buffer < lowvram_model_memory
+                else:
+                    next_stream_mem = sum(
+                        x1[1] for x1 in loading[i+1:i+1+comfy.model_management.NUM_STREAMS]
+                        if not self._is_host_row_embedding(x1[2], x1[3], x1[1])
+                    )
+                    potential_offload = max(offload_buffer, module_offload_mem + next_stream_mem)
+                    lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
 
                 weight_key = "{}.weight".format(n)
                 bias_key = "{}.bias".format(n)
@@ -1202,7 +1232,7 @@ class ModelPatcher:
             memory_freed = 0
             patch_counter = 0
             unload_list = self._load_list()
-            unload_list.sort()
+            unload_list.sort(key=lambda x: (self._non_dynamic_load_priority(x[2], x[3], x[1]), x[0]))
 
             offload_buffer = self.model.model_offload_buffer_memory
             if len(unload_list) > 0:
