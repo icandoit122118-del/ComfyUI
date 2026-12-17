@@ -1578,7 +1578,16 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
     if isinstance(module.weight, QuantizedTensor):
         params = getattr(module.weight, "_params", None)
         if getattr(params, "tiled", False) and module.weight._layout_cls == "TensorWiseINT8Layout":
-            qdata_rm, scale = quant_ops.TensorWiseINT8Layout.get_plain_tensors(module.weight)
+            # Untile on CPU when resident on CUDA so state_dict() / ModelSave doesn't duplicate
+            # the full tiled INT8 model in VRAM and OOM on 8GB GPUs.
+            qdata = module.weight._qdata
+            scale = params.scale
+            if qdata.is_cuda:
+                n, k = qdata.shape
+                qdata_rm = qdata.cpu().view(n // 256, k // 64, 256, 64).transpose(1, 2).reshape(n, k)
+                scale = scale.cpu() if scale.is_cuda else scale
+            else:
+                qdata_rm, scale = quant_ops.TensorWiseINT8Layout.get_plain_tensors(module.weight)
             sd[f"{prefix}weight"] = qdata_rm
             sd[f"{prefix}weight_scale"] = scale
         else:
