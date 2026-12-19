@@ -369,6 +369,7 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
     current_time: float = 0.0
     last_gc_collect = 0
     need_gc = False
+    trim_after_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
     output_scan_pending = False
@@ -434,11 +435,13 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 if flags.get("unload_models", free_memory):
                     comfy.model_management.unload_all_models()
                     need_gc = True
+                    trim_after_gc = True
                     last_gc_collect = 0
 
                 if free_memory:
                     e.reset()
                     need_gc = True
+                    trim_after_gc = True
                     last_gc_collect = 0
 
                 if need_gc:
@@ -446,6 +449,10 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                     if (current_time - last_gc_collect) > gc_collect_interval:
                         gc.collect()
                         comfy.model_management.soft_empty_cache()
+                        # Unloaded models held by reference cycles are only freed by this collect:
+                        # hand their heap pages back to the OS now (free_memory trimmed too early).
+                        comfy.model_management.trim_host_memory_after_gc(force=trim_after_gc)
+                        trim_after_gc = False
                         last_gc_collect = current_time
                         need_gc = False
                         hook_breaker_ac10a0.restore_functions()

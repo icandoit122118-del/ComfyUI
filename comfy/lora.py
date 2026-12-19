@@ -20,6 +20,7 @@ import comfy.memory_management
 import comfy.utils
 import comfy.model_management
 import comfy.model_base
+import comfy.ops
 import comfy.weight_adapter as weight_adapter
 import logging
 import torch
@@ -104,7 +105,7 @@ def load_lora(lora, to_load, log_missing=True):
     return patch_dict
 
 def model_lora_keys_clip(model, key_map={}):
-    sdk = model.state_dict().keys()
+    sdk = comfy.ops.state_dict_keys(model)
     prefix_set = set()
     for k in sdk:
         if k.endswith(".weight"):
@@ -194,7 +195,10 @@ def model_lora_keys_clip(model, key_map={}):
     return key_map
 
 def model_lora_keys_unet(model, key_map={}):
-    sd = model.state_dict()
+    # Keys (and shapes, read below for fused q/k/v and gate_up splits) only: resident tensors as-is,
+    # so tiled INT8 weights are not untiled through a full host copy for every LoRA load.
+    with comfy.ops.state_dict_keys_only():
+        sd = model.state_dict()
     sdk = sd.keys()
 
     for k in sdk:

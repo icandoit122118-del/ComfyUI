@@ -652,8 +652,12 @@ WINDOWS_PIN_EVICTION_SWAP_PERCENT = 5.0
 WINDOWS_PIN_EVICTION_EMERGENCY_AVAILABLE = 512 * 1024 ** 2
 
 def module_size(module):
+    import comfy.ops  # comfy.ops imports this module
     module_mem = 0
-    sd = module.state_dict()
+    # Only nbytes is read, which the resident tensors share with the saved form; keys-only mode keeps
+    # tiled INT8 weights from being untiled through a full host copy just to be measured.
+    with comfy.ops.state_dict_keys_only():
+        sd = module.state_dict()
     for k in sd:
         t = sd[k]
         module_mem += t.nbytes
@@ -941,6 +945,9 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
     if len(unloaded_model) > 0:
         soft_empty_cache()
         _trim_host_memory()
+        # Unloaded models in reference cycles only release their host memory at the next
+        # gc.collect(); trim again right after it (see trim_host_memory_after_gc).
+        request_host_memory_trim()
     elif device is not None:
         if vram_state != VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
@@ -1077,7 +1084,7 @@ def cleanup_models_gc():
     if do_gc:
         gc.collect()
         soft_empty_cache()
-        _trim_host_memory()
+        trim_host_memory_after_gc(force=True)
 
         for i in range(len(current_loaded_models)):
             cur = current_loaded_models[i]
@@ -2282,6 +2289,25 @@ def _trim_host_memory():
             _LIBC_MALLOC_TRIM(0)
         except Exception:
             pass
+
+_HOST_TRIM_PENDING = False
+
+def request_host_memory_trim():
+    """Ask for a malloc_trim after the next gc.collect() (models were unloaded / memory freed)."""
+    global _HOST_TRIM_PENDING
+    _HOST_TRIM_PENDING = True
+
+def trim_host_memory_after_gc(force=False):
+    """Call right after gc.collect(): returns the heap pages the collection just freed to the OS.
+
+    Runs when forced (/free, unload_models) or when a model unload requested it; returns whether a
+    trim ran. Trimming before the collection misses everything still held by reference cycles."""
+    global _HOST_TRIM_PENDING
+    if not (force or _HOST_TRIM_PENDING):
+        return False
+    _HOST_TRIM_PENDING = False
+    _trim_host_memory()
+    return True
 
 def soft_empty_cache(force=False):
     if cpu_mode():

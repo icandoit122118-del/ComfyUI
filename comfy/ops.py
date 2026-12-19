@@ -21,6 +21,7 @@ import torch
 import logging
 import contextlib
 import dataclasses
+import threading
 import inspect
 import comfy.model_management
 from comfy.cli_args import args, PerformanceFeature
@@ -158,9 +159,15 @@ def kitchen_conv(conv, input, weight, bias):
     if extra:
         weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, 0, 0, 0, 0, extra))
         bias = torch.nn.functional.pad(bias, (0, extra)) if bias is not None else None
-    out = ck.fp16_conv3d(input, weight, bias, None, stride)[:, :out_channels]
+    out = ck.fp16_conv3d(input, weight, bias, None, stride)
+    if extra:
+        out = out[:, :out_channels]
     if dims == 2:
         out = out.squeeze(2)
+    # out_channels % 8 == 0 and already laid out as the caller's input: hand the kernel output back
+    # without another full-frame copy.
+    if out.is_contiguous(memory_format=memory_format):
+        return out
     return out.contiguous(memory_format=memory_format)
 
 cast_to = comfy.model_management.cast_to #TODO: remove once no more references
@@ -1564,6 +1571,49 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
             missing_keys.remove(key)
 
 
+_STATE_DICT_MODE = threading.local()
+
+
+@contextlib.contextmanager
+def state_dict_keys_only():
+    """Within this context quantized modules emit their state_dict keys without materializing values.
+
+    Key lookups (LoRA key maps, add_patches, bypass adapters, hook patching) only need names, but a
+    resident tiled INT8 weight is untiled with a full device-to-host copy on every state_dict() call.
+    Values emitted here are the resident tensors as-is (tiled INT8 bytes included), so the dict must
+    never be saved or used for anything but its keys."""
+    previous = getattr(_STATE_DICT_MODE, "keys_only", False)
+    _STATE_DICT_MODE.keys_only = True
+    try:
+        yield
+    finally:
+        _STATE_DICT_MODE.keys_only = previous
+
+
+def state_dict_keys_only_active():
+    return getattr(_STATE_DICT_MODE, "keys_only", False)
+
+
+def state_dict_keys(module):
+    """Ordered state_dict keys of module, identical to list(module.state_dict().keys()), without copies."""
+    with state_dict_keys_only():
+        return list(module.state_dict().keys())
+
+
+def _untile_int8_weight(weight):
+    """Row-major (qdata, scale) of a tiled TensorWiseINT8Layout weight; CPU-resident if it was on CUDA.
+
+    The untile itself is comfy_kitchen's TensorWiseINT8Layout.get_plain_tensors; a CUDA-resident weight
+    is first copied to the host as-is so the untiled copy never doubles the weight in VRAM."""
+    layout = quant_ops.TensorWiseINT8Layout
+    qdata, params = weight._qdata, weight._params
+    if qdata.is_cuda:
+        scale = params.scale
+        host_params = dataclasses.replace(params, scale=scale.cpu() if isinstance(scale, torch.Tensor) else scale)
+        weight = QuantizedTensor(qdata.cpu(), weight._layout_cls, host_params)
+    return layout.get_plain_tensors(weight)
+
+
 def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extra_quant_params=()):
     """Shared state_dict body. extra_quant_conf merges into the comfy_quant JSON;
     extra_quant_params names attributes written as additional top-level keys."""
@@ -1578,16 +1628,12 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
     if isinstance(module.weight, QuantizedTensor):
         params = getattr(module.weight, "_params", None)
         if getattr(params, "tiled", False) and module.weight._layout_cls == "TensorWiseINT8Layout":
-            # Untile on CPU when resident on CUDA so state_dict() / ModelSave doesn't duplicate
-            # the full tiled INT8 model in VRAM and OOM on 8GB GPUs.
-            qdata = module.weight._qdata
-            scale = params.scale
-            if qdata.is_cuda:
-                n, k = qdata.shape
-                qdata_rm = qdata.cpu().view(n // 256, k // 64, 256, 64).transpose(1, 2).reshape(n, k)
-                scale = scale.cpu() if scale.is_cuda else scale
+            # The resident tiled weight is untiled on the CPU only when values are wanted (saving,
+            # explicit state_dict()); key lookups under state_dict_keys_only() copy nothing.
+            if state_dict_keys_only_active():
+                qdata_rm, scale = module.weight._qdata, params.scale
             else:
-                qdata_rm, scale = quant_ops.TensorWiseINT8Layout.get_plain_tensors(module.weight)
+                qdata_rm, scale = _untile_int8_weight(module.weight)
             sd[f"{prefix}weight"] = qdata_rm
             sd[f"{prefix}weight_scale"] = scale
         else:

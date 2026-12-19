@@ -848,7 +848,7 @@ class ModelPatcher:
         with self.use_ejected():
             p = set()
             weights_changed = False
-            model_sd = self.model.state_dict()
+            model_sd = set(comfy.ops.state_dict_keys(self.model))
             for k in patches:
                 offset = None
                 function = None
@@ -885,9 +885,8 @@ class ModelPatcher:
             return list(p)
 
     def get_key_patches(self, filter_prefix=None):
-        model_sd = self.model_state_dict()
         p = {}
-        for k in model_sd:
+        for k in self.model_state_dict_keys():
             if filter_prefix is not None:
                 if not k.startswith(filter_prefix):
                     continue
@@ -912,6 +911,14 @@ class ModelPatcher:
             else:
                 p[k] = [(weight, convert_func)]
         return p
+
+    def model_state_dict_keys(self, filter_prefix=None):
+        """Same keys, in the same order, as model_state_dict(), without materializing any values."""
+        with self.use_ejected():
+            keys = comfy.ops.state_dict_keys(self.model)
+        if filter_prefix is not None:
+            keys = [k for k in keys if k.startswith(filter_prefix)]
+        return keys
 
     def model_state_dict(self, filter_prefix=None):
         with self.use_ejected():
@@ -1673,7 +1680,7 @@ class ModelPatcher:
             # NOTE: this mirrors behavior of add_patches func
             current_hook_patches: dict[str,list] = self.hook_patches.get(hook.hook_ref, {})
             p = set()
-            model_sd = self.model.state_dict()
+            model_sd = set(comfy.ops.state_dict_keys(self.model))
             for k in patches:
                 if isinstance(patches[k], tuple) and len(patches[k]) == 2 and patches[k][0] == "config":
                     continue
@@ -1728,7 +1735,7 @@ class ModelPatcher:
     def patch_hooks(self, hooks: comfy.hooks.HookGroup):
         with self.use_ejected():
             if hooks is not None:
-                model_sd_keys = list(self.model_state_dict().keys())
+                model_sd_keys = self.model_state_dict_keys()
                 memory_counter = None
                 if self.hook_mode == comfy.hooks.EnumHookMode.MaxSpeed:
                     # TODO: minimum_counter should have a minimum that conforms to loaded model requirements

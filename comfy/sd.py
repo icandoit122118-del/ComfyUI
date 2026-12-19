@@ -226,7 +226,7 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
 
         # Apply adapter patches via bypass injection
         manager = comfy.weight_adapter.BypassInjectionManager()
-        model_sd_keys = set(new_modelpatcher.model.state_dict().keys())
+        model_sd_keys = set(comfy.ops.state_dict_keys(new_modelpatcher.model))
         _add_bypass_adapters(manager, bypass_patches, model_sd_keys, strength_model, k)
 
         injections = manager.create_injections(new_modelpatcher.model)
@@ -246,7 +246,7 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
 
         # Apply adapter patches via bypass injection
         clip_manager = comfy.weight_adapter.BypassInjectionManager()
-        clip_sd_keys = set(new_clip.cond_stage_model.state_dict().keys())
+        clip_sd_keys = set(comfy.ops.state_dict_keys(new_clip.cond_stage_model))
         _add_bypass_adapters(clip_manager, bypass_patches, clip_sd_keys, strength_clip, k1)
 
         clip_injections = clip_manager.create_injections(new_clip.cond_stage_model)
