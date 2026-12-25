@@ -568,7 +568,7 @@ class Decoder(nn.Module):
             return
 
         total_bytes = sample.numel() * sample.element_size()
-        num_chunks = (total_bytes + max_chunk_size - 1) // max_chunk_size
+        num_chunks = min(sample.shape[2], (total_bytes + max_chunk_size - 1) // max_chunk_size)
 
         if num_chunks == 1:
             # when we are not chunking, detach our x so the callee can free it as soon as they are done

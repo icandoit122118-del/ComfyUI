@@ -75,7 +75,7 @@ class ReferenceMultiLatent(io.ComfyNode):
                     width = max(1, round(width * scale))
                     height = max(1, round(height * scale))
                     image = comfy.utils.common_upscale(image.movedim(-1, 1), width, height, "lanczos", "disabled").movedim(1, -1)
-                ref_latents.append(vae.encode(image))
+                ref_latents.append(vae.encode(image[:, :, :, :3]))
 
         if ref_latents:
             positive = node_helpers.conditioning_set_values(positive, {"reference_latents": ref_latents}, append=True)

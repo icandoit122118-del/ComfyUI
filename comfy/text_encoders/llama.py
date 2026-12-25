@@ -791,11 +791,34 @@ class Attention(nn.Module):
         xv = xv.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         if self.q_norm is not None:
-            xq = self.q_norm(xq)
-        if self.k_norm is not None:
-            xk = self.k_norm(xk)
-
-        xq, xk = apply_rope(xq, xk, freqs_cis=freqs_cis)
+            if (
+                not comfy.model_management.in_training
+                and self.k_norm is not None
+                and not getattr(self.q_norm, "add", False)
+                and not getattr(self.k_norm, "add", False)
+                and xq.is_cuda
+                and xq.dtype in (torch.float16, torch.bfloat16)
+                and hasattr(comfy_kitchen, "rms_rope_split_half1_")
+            ):
+                mat = rope_matrix(freqs_cis)
+                if mat.ndim == 5:
+                    mat = mat.unsqueeze(0)
+                if mat.is_cuda:
+                    xq = comfy_kitchen.rms_rope_split_half1_(xq, mat, self.q_norm.scale(), self.q_norm.eps)
+                    xk = comfy_kitchen.rms_rope_split_half1_(xk, mat, self.k_norm.scale(), self.k_norm.eps)
+                else:
+                    xq = self.q_norm(xq)
+                    xk = self.k_norm(xk)
+                    xq, xk = apply_rope(xq, xk, freqs_cis=freqs_cis)
+            else:
+                xq = self.q_norm(xq)
+                if self.k_norm is not None:
+                    xk = self.k_norm(xk)
+                xq, xk = apply_rope(xq, xk, freqs_cis=freqs_cis)
+        else:
+            if self.k_norm is not None:
+                xk = self.k_norm(xk)
+            xq, xk = apply_rope(xq, xk, freqs_cis=freqs_cis)
 
         fixed_cache = past_key_value if isinstance(past_key_value, FixedKV) else None
         if fixed_cache is not None:
@@ -920,8 +943,11 @@ class TransformerBlock(nn.Module):
 
         # MLP
         residual = x
-        x = self.post_attention_layernorm(x)
-        x = self.mlp(x)
+        if not getattr(self.post_attention_layernorm, "add", False):
+            x = self.mlp(x, norm=self.post_attention_layernorm)
+        else:
+            x = self.post_attention_layernorm(x)
+            x = self.mlp(x)
         x = torch.add(residual, x, out=output)
 
         return x, present_key_value
@@ -1091,6 +1117,8 @@ class Llama2_(nn.Module):
             if position_ids is None:
                 position_ids = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(0)
             freqs_cis = self.compute_freqs_cis(position_ids, x.device)
+        if isinstance(freqs_cis, tuple) and len(freqs_cis) == 3 and torch.is_tensor(freqs_cis[0]):
+            freqs_cis = rope_matrix(freqs_cis)
 
         mask = None
         if attention_mask is not None:

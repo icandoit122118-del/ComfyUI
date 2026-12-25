@@ -58,6 +58,34 @@ class UpscaleModelLoader(io.ComfyNode):
     load_model = execute  # TODO: remove
 
 
+def resolve_upscale_dtype(upscale_model, precision: str = "auto") -> torch.dtype:
+    """Choose a safe inference dtype for spandrel upscalers (avoids DAT FP16 NaN & DySample BF16 drift)."""
+    supports_half = bool(getattr(upscale_model, "supports_half", False))
+    supports_bf16 = bool(getattr(upscale_model, "supports_bfloat16", False))
+    has_dysample = "DySample" in getattr(upscale_model, "tags", ())
+    if precision == "fp32":
+        return torch.float32
+    if precision == "bf16":
+        if supports_bf16:
+            return torch.bfloat16
+        logging.warning("Upscale model does not advertise bf16 support; falling back to fp32.")
+        return torch.float32
+    if precision == "fp16":
+        if supports_half:
+            return torch.float16
+        if supports_bf16 and not has_dysample:
+            logging.warning("Upscale model does not support fp16 (NaN risk on DAT); falling back to bf16.")
+            return torch.bfloat16
+        logging.warning("Upscale model does not support fp16; falling back to fp32.")
+        return torch.float32
+    # auto
+    if supports_half:
+        return torch.float16
+    if supports_bf16 and not has_dysample:
+        return torch.bfloat16
+    return torch.float32
+
+
 class ImageUpscaleWithModel(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -69,6 +97,13 @@ class ImageUpscaleWithModel(io.ComfyNode):
             inputs=[
                 io.UpscaleModel.Input("upscale_model"),
                 io.Image.Input("image"),
+                io.Combo.Input(
+                    "precision",
+                    options=["auto", "fp16", "bf16", "fp32"],
+                    default="auto",
+                    optional=True,
+                    tooltip="auto: RRDBNet->fp16, DAT->bf16, RealPLKSR+DySample->fp32 (avoids DAT FP16 NaN and DySample BF16 coord drift).",
+                ),
             ],
             outputs=[
                 io.Image.Output(),
@@ -76,7 +111,7 @@ class ImageUpscaleWithModel(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, upscale_model, image) -> io.NodeOutput:
+    def execute(cls, upscale_model, image, precision="auto") -> io.NodeOutput:
         device = upscale_model.patcher.load_device
 
         alpha = None
@@ -84,8 +119,10 @@ class ImageUpscaleWithModel(io.ComfyNode):
             alpha = image[..., 3:4]
             image = image[..., :3]
 
-        memory_required = (512 * 512 * 3) * image.element_size() * max(upscale_model.scale, 1.0) * 384.0 #The 384.0 is an estimate of how much some of these models take, TODO: make it more accurate
-        memory_required += image.nelement() * image.element_size()
+        run_dtype = resolve_upscale_dtype(upscale_model, precision)
+        dtype_bytes = torch.empty((), dtype=run_dtype).element_size()
+        memory_required = (512 * 512 * 3) * dtype_bytes * max(upscale_model.scale, 1.0) * 384.0 #The 384.0 is an estimate of how much some of these models take, TODO: make it more accurate
+        memory_required += image.nelement() * dtype_bytes
         model_management.load_models_gpu([upscale_model.patcher], memory_required=memory_required, force_full_load=True)
 
         in_img = image.movedim(-1,-3).to(device)
@@ -95,18 +132,27 @@ class ImageUpscaleWithModel(io.ComfyNode):
 
         output_device = comfy.model_management.intermediate_device()
 
-        oom = True
-        while oom:
-            try:
-                steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
-                pbar = comfy.utils.ProgressBar(steps)
-                s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.float()), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
-                oom = False
-            except Exception as e:
-                model_management.raise_non_oom(e)
-                tile //= 2
-                if tile < 128:
-                    raise e
+        orig_dtype = next(upscale_model.model.parameters(), None)
+        orig_dtype = orig_dtype.dtype if orig_dtype is not None else torch.float32
+        cast_needed = orig_dtype != run_dtype
+        if cast_needed:
+            upscale_model.to(run_dtype)
+        try:
+            oom = True
+            while oom:
+                try:
+                    steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
+                    pbar = comfy.utils.ProgressBar(steps)
+                    s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.to(run_dtype)), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
+                    oom = False
+                except Exception as e:
+                    model_management.raise_non_oom(e)
+                    tile //= 2
+                    if tile < 128:
+                        raise e
+        finally:
+            if cast_needed:
+                upscale_model.to(orig_dtype)
 
         s = torch.clamp(s.movedim(-3,-1), min=0, max=1.0).to(comfy.model_management.intermediate_dtype())
 

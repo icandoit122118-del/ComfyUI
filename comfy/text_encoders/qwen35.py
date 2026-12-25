@@ -541,12 +541,35 @@ class GatedAttention(nn.Module):
         xq, gate = qg[..., :self.head_dim], qg[..., self.head_dim:]
         gate = gate.reshape(batch_size, seq_length, -1)  # [B, seq, inner_size]
 
-        xq = self.q_norm(xq).transpose(1, 2)  # [B, heads, seq, head_dim]
-        xk = self.k_norm(xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        xk = xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)
         xv = xv.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
-
-        # Apply partial RoPE
-        xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
+        if (
+            not comfy.model_management.in_training
+            and xq.is_cuda
+            and xq.dtype in (torch.float16, torch.bfloat16)
+            and not getattr(self.q_norm, "add", False)
+            and not getattr(self.k_norm, "add", False)
+            and hasattr(comfy_kitchen, "rms_rope_split_half_")
+        ):
+            xq = xq.transpose(1, 2)
+            xk = xk.transpose(1, 2)
+            mat = rope_matrix(freqs_cis)
+            if mat.ndim == 5:
+                mat = mat.unsqueeze(0)
+            if mat.is_cuda:
+                xq, xk = comfy_kitchen.rms_rope_split_half_(
+                    xq, xk, mat, self.q_norm.scale(), self.k_norm.scale(),
+                    self.q_norm.eps, rot_dim=self.rotary_dim,
+                )
+            else:
+                xq = self.q_norm(xq)
+                xk = self.k_norm(xk)
+                xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
+        else:
+            xq = self.q_norm(xq).transpose(1, 2)  # [B, heads, seq, head_dim]
+            xk = self.k_norm(xk).transpose(1, 2)
+            # Apply partial RoPE
+            xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
 
         # KV cache
         present_key_value = past_key_value
@@ -902,6 +925,7 @@ class MTPHead(nn.Module):
 # Model Wrapper
 class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
     model_type = "qwen35_2b"
+    has_visual = True
 
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
@@ -911,31 +935,37 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         self.mtp = None
         if config.mtp:
             self.mtp = MTPHead(config, device=device, dtype=dtype, ops=operations)
-        # Prefer small-M execution for autoregressive linears, including the draft/head.
-        decode_units = [self.model.layers] + ([self.mtp] if config.mtp else []) + ([self.model.lm_head] if config.lm_head else [])
-        for unit in decode_units:
-            for m in unit.modules():
-                if isinstance(m, comfy.ops.MixedPrecisionOp):
-                    m.comfy_gemv_optimized = True
-                    if m._combined_linear is not None:
-                        m._combined_linear.comfy_gemv_optimized = True
-        vision_overrides = QWEN35_MODELS.get(self.model_type, {}).get("vision", {})
-        vision_config = {**QWEN35_VISION_DEFAULTS, **vision_overrides, "out_hidden_size": config.hidden_size}
-        self.visual = Qwen35VisionModel(vision_config, device=device, dtype=dtype, ops=operations)
+        # Prefer small-M execution only for autoregressive decode models (lm_head/mtp present);
+        # conditioning-only encoders like MOSS-Image run prompt prefill (M=64..512) and benefit from big-tile GEMM.
+        if config.mtp or config.lm_head:
+            decode_units = [self.model.layers] + ([self.mtp] if config.mtp else []) + ([self.model.lm_head] if config.lm_head else [])
+            for unit in decode_units:
+                for m in unit.modules():
+                    if isinstance(m, comfy.ops.MixedPrecisionOp):
+                        m.comfy_gemv_optimized = True
+                        if m._combined_linear is not None:
+                            m._combined_linear.comfy_gemv_optimized = True
+        if self.has_visual:
+            vision_overrides = QWEN35_MODELS.get(self.model_type, {}).get("vision", {})
+            vision_config = {**QWEN35_VISION_DEFAULTS, **vision_overrides, "out_hidden_size": config.hidden_size}
+            self.visual = Qwen35VisionModel(vision_config, device=device, dtype=dtype, ops=operations)
+        else:
+            self.visual = None
         self.dtype = dtype
 
     def get_dynamic_vram__units(self):
         units, last_units = self.model.get_dynamic_vram__units()
         # head and MTP draft weights run every decode step: fault them resident ahead of the body.
         # a separate embedding goes last: evicted, its rows are gathered from the host copy instead.
-        # a tied table is the head, so it stays first.
-        head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
-        hot = head if self.mtp is None else (head, self.mtp)
         if hasattr(self.model, "lm_head"):
+            hot = self.model.lm_head if self.mtp is None else (self.model.lm_head, self.mtp)
             return [hot, *units], [*last_units, self.model.embed_tokens]
-        return [hot, *units], last_units
+        prefix = [self.mtp] if self.mtp is not None else []
+        return [*prefix, *units], [*last_units, self.model.embed_tokens]
 
     def preprocess_embed(self, embed, device):
+        if embed["type"] in ("image", "video") and self.visual is None:
+            raise RuntimeError("Qwen3.5 vision tower is disabled (set COMFY_MOSS_KEEP_VISUAL=1 to enable multimodal inputs)")
         if embed["type"] == "image":
             # Qwen3.5 normalizes to [-1, 1] (mean/std 0.5), same as Qwen3-VL.
             image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
@@ -1404,10 +1434,11 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
 
 
 class Qwen35ClipModel(sd1_clip.SDClipModel):
-    def __init__(self, device="cpu", layer="hidden", layer_idx=-2, dtype=None, attention_mask=True, model_options={}, model_type="qwen35_2b", mtp=False, lm_head=None):
+    def __init__(self, device="cpu", layer="hidden", layer_idx=-2, dtype=None, attention_mask=True, model_options={}, model_type="qwen35_2b", mtp=False, lm_head=None, visual=True):
         class Qwen35_(Qwen35):
             pass
         Qwen35_.model_type = model_type
+        Qwen35_.has_visual = visual
 
         config_overrides = {}
         if mtp:

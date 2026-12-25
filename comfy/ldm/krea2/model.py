@@ -131,7 +131,8 @@ class Attention(nn.Module):
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
         has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
-        extra_options = transformer_options.copy()
+        has_attn1_out_patch = "block_index" in transformer_options and "attn1_output_patch" in transformer_patches
+        extra_options = transformer_options.copy() if (has_attn1_patch or has_attn1_out_patch) else None
         qkvg = self.combined_qkvg.forward(x)
         if qkvg is not NotImplemented:
             q, k, v, gate = qkvg.split((self._q_dim, self._kv_dim, self._kv_dim, self._dim), dim=-1)
@@ -145,8 +146,12 @@ class Attention(nn.Module):
         if not has_attn1_patch and _can_use_ck_rms_rope1(q, freqs):
             q_w = (comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=torch.float32, device=q.device) + 1.0).to(q.dtype)
             k_w = (comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=torch.float32, device=k.device) + 1.0).to(k.dtype)
-            q = comfy.quant_ops.ck.rms_rope1(q, freqs, q_w, self.qknorm.qnorm.eps)
-            k = comfy.quant_ops.ck.rms_rope1(k, freqs, k_w, self.qknorm.knorm.eps)
+            if hasattr(comfy.quant_ops.ck, "rms_rope1_"):
+                q = comfy.quant_ops.ck.rms_rope1_(q, freqs, q_w, self.qknorm.qnorm.eps)
+                k = comfy.quant_ops.ck.rms_rope1_(k, freqs, k_w, self.qknorm.knorm.eps)
+            else:
+                q = comfy.quant_ops.ck.rms_rope1(q, freqs, q_w, self.qknorm.qnorm.eps)
+                k = comfy.quant_ops.ck.rms_rope1(k, freqs, k_w, self.qknorm.knorm.eps)
         else:
             q, k = self.qknorm(q, k)
 
@@ -378,9 +383,11 @@ class SingleStreamDiT(nn.Module):
             operations.Linear(features, features * 6, device=device, dtype=dtype),
         )
         self._text_embed_cache = []
+        self._rope_cache = []
 
     def clear_text_embedder_cache(self):
         self._text_embed_cache.clear()
+        self._rope_cache.clear()
 
     def _run_text_fusion(self, context, transformer_options):
         # txtfusion (655 MiB) + txtmlp (51 MiB) are timestep-independent; cache up to 2 exact entries
@@ -406,7 +413,8 @@ class SingleStreamDiT(nn.Module):
         out = self.txtmlp(self.txtfusion(context, mask=None, transformer_options=transformer_options))
         entry = (context.detach().clone(), out.detach())
         self._text_embed_cache.insert(0, entry)
-        if len(self._text_embed_cache) > 2:
+        max_entries = max(2, int(os.environ.get("COMFY_KREA2_TEXT_CACHE_SIZE", "6")))
+        while len(self._text_embed_cache) > max_entries:
             self._text_embed_cache.pop()
         return out
 
@@ -492,11 +500,31 @@ class SingleStreamDiT(nn.Module):
             timestep_zero_index += txtlen
 
         # Position ids: text at 0, image at (0, h_idx, w_idx).
-        pos = torch.cat((txtpos, imgpos), dim=1)
-        del txtpos, imgpos
+        if _is_inference_fastpath() and ref_latents is None and "post_input" not in patches:
+            rope_key = (bs, txtlen, tuple(imgpos.shape), imgpos.dtype, str(device))
+            freqs = None
+            for idx, (rk, rv) in enumerate(self._rope_cache):
+                if rk == rope_key:
+                    freqs = rv
+                    if idx != 0:
+                        self._rope_cache.insert(0, self._rope_cache.pop(idx))
+                    break
+            if freqs is None:
+                pos = torch.cat((txtpos, imgpos), dim=1)
+                del txtpos, imgpos
+                freqs = self.pe_embedder(pos).detach()
+                del pos
+                self._rope_cache.insert(0, (rope_key, freqs))
+                if len(self._rope_cache) > 2:
+                    self._rope_cache.pop()
+            else:
+                del txtpos, imgpos
+        else:
+            pos = torch.cat((txtpos, imgpos), dim=1)
+            del txtpos, imgpos
 
-        freqs = self.pe_embedder(pos)
-        del pos
+            freqs = self.pe_embedder(pos)
+            del pos
 
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "single"

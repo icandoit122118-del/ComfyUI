@@ -14,12 +14,12 @@ class MOSSImageTokenizer(comfy.text_encoders.qwen35.Qwen35ImageTokenizer):
 
 
 class MOSSImageTEModel(sd1_clip.SD1ClipModel):
-    def __init__(self, device="cpu", dtype=None, model_options={}, mtp=False, lm_head=False):
-        clip_model = lambda **kw: comfy.text_encoders.qwen35.Qwen35ClipModel(**kw, layer="last", layer_idx=None, model_type="qwen35_9b", mtp=mtp, lm_head=lm_head)
+    def __init__(self, device="cpu", dtype=None, model_options={}, mtp=False, lm_head=False, visual=False):
+        clip_model = lambda **kw: comfy.text_encoders.qwen35.Qwen35ClipModel(**kw, layer="last", layer_idx=None, model_type="qwen35_9b", mtp=mtp, lm_head=lm_head, visual=visual)
         super().__init__(device=device, dtype=dtype, name="qwen35_9b", clip_model=clip_model, model_options=model_options)
 
 
-def te(dtype_llama=None, llama_quantization_metadata=None, mtp=False, lm_head=False):
+def te(dtype_llama=None, llama_quantization_metadata=None, mtp=False, lm_head=False, visual=False):
     class MOSSImageTEModel_(MOSSImageTEModel):
         def __init__(self, device="cpu", dtype=None, model_options={}):
             if dtype_llama is not None:
@@ -27,5 +27,5 @@ def te(dtype_llama=None, llama_quantization_metadata=None, mtp=False, lm_head=Fa
             if llama_quantization_metadata is not None:
                 model_options = model_options.copy()
                 model_options["quantization_metadata"] = llama_quantization_metadata
-            super().__init__(device=device, dtype=dtype, model_options=model_options, mtp=mtp, lm_head=lm_head)
+            super().__init__(device=device, dtype=dtype, model_options=model_options, mtp=mtp, lm_head=lm_head, visual=visual)
     return MOSSImageTEModel_

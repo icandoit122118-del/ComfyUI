@@ -1535,15 +1535,17 @@ class VAE:
             if self.handles_tiling and dims in (2, 3):
                 output = self._decode_tiled_owned(samples, **self._owned_tiled_args(tile_x, tile_y, overlap, tile_t, overlap_t))
             elif dims == 1 or self.extra_1d_channel is not None:
-                args.pop("tile_y")
+                args.pop("tile_y", None)
                 output = self.decode_tiled_1d(samples, **args)
             elif dims == 2:
                 output = self.decode_tiled_(samples, **args)
             elif dims == 3:
+                eff_tile = min(tile_x if tile_x is not None else 32, tile_y if tile_y is not None else 32)
+                spatial_overlap = overlap if overlap is not None else max(1, eff_tile // 4)
                 if overlap_t is None:
-                    args["overlap"] = (1, overlap, overlap)
+                    args["overlap"] = (1, spatial_overlap, spatial_overlap)
                 else:
-                    args["overlap"] = (max(1, overlap_t), overlap, overlap)
+                    args["overlap"] = (max(1, overlap_t), spatial_overlap, spatial_overlap)
                 if tile_t is not None:
                     args["tile_t"] = max(2, tile_t)
 
@@ -1619,7 +1621,14 @@ class VAE:
             else:
                 pixel_samples = pixel_samples.unsqueeze(2)
 
-        memory_used = self.memory_used_encode(pixel_samples.shape, self.vae_dtype)  # TODO: calculate mem required for tile
+        default_tile = 256 if dims == 3 else 512
+        est_shape = self._tile_bounded_shape(
+            pixel_samples.shape,
+            tile_x if tile_x is not None else default_tile,
+            tile_y if tile_y is not None else default_tile,
+            tile_t,
+        )
+        memory_used = self.memory_used_encode(est_shape, self.vae_dtype)
         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
 
         args = {}
@@ -1632,7 +1641,7 @@ class VAE:
 
         with model_management.cuda_device_context(self.device):
             if dims == 1:
-                args.pop("tile_y")
+                args.pop("tile_y", None)
                 samples = self.encode_tiled_1d(pixel_samples, **args)
             elif dims == 2:
                 samples = self.encode_tiled_(pixel_samples, **args)
@@ -2119,11 +2128,15 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
             if clip_type == CLIPType.MOSS_IMAGE and te_model == TEModel.QWEN35_9B:  # MOSS-Image: stock Qwen3.5-9B, last hidden state, open think block.
                 keep_lm_head = os.environ.get("COMFY_MOSS_KEEP_LM_HEAD") == "1"
-                if not keep_lm_head:
-                    # MOSS-Image only encodes conditioning hidden states; drop unused lm_head (971 MiB) and mtp (264 MiB).
-                    for k in [k for k in clip_data[0] if k.startswith(("model.lm_head.", "mtp."))]:
+                keep_visual = os.environ.get("COMFY_MOSS_KEEP_VISUAL") == "1"
+                drop_prefixes = () if keep_lm_head else ("model.lm_head.", "mtp.")
+                if not keep_visual:
+                    drop_prefixes = drop_prefixes + ("visual.",)
+                if drop_prefixes:
+                    # MOSS-Image T2I only encodes text conditioning; drop unused lm_head (971 MiB), mtp (264 MiB), and visual (479 MiB).
+                    for k in [k for k in clip_data[0] if k.startswith(drop_prefixes)]:
                         clip_data[0].pop(k, None)
-                clip_target.clip = comfy.text_encoders.moss_image.te(**llama_detect(clip_data), mtp=keep_lm_head and ("mtp.fc.weight" in clip_data[0]), lm_head=keep_lm_head)
+                clip_target.clip = comfy.text_encoders.moss_image.te(**llama_detect(clip_data), mtp=keep_lm_head and ("mtp.fc.weight" in clip_data[0]), lm_head=keep_lm_head, visual=keep_visual)
                 clip_target.tokenizer = comfy.text_encoders.moss_image.MOSSImageTokenizer
             elif clip_type == CLIPType.PAN2 and te_model == TEModel.QWEN35_9B:  # PAN 2: stock Qwen3.5-9B, layer 30 of 32, the caption span after the system turn.
                 clip_target.clip = comfy.text_encoders.pan2.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0])
