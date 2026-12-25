@@ -965,6 +965,12 @@ optimized_attention_masked = optimized_attention
 # register core-supported attention functions
 if COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE:
     register_attention_function("comfy_kitchen_int8", attention_comfy_kitchen_int8)
+try:
+    _sol_avail = getattr(comfy_kitchen, "sol_attn_is_available", None)
+    if _sol_avail is not None and _sol_avail(model_management.get_torch_device()):
+        register_attention_function("comfy_kitchen_sol", attention_comfy_kitchen_sol)
+except Exception:
+    pass
 if SAGE_ATTENTION_IS_AVAILABLE:
     register_attention_function("sage", attention_sage)
 if SAGE_ATTENTION3_IS_AVAILABLE:

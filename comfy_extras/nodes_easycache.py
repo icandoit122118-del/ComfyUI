@@ -86,7 +86,7 @@ def easycache_forward_wrapper(executor, *args, **kwargs):
             easycache.approx_output_change_rates.append(approx_output_change_rate.item())
             if easycache.verbose:
                 logging.info(f"EasyCache [verbose] - approx_output_change_rate: {approx_output_change_rate}")
-        if input_change is not None:
+        if input_change is not None and input_change > 0:
             easycache.relative_transformation_rate = output_change / input_change
         if easycache.verbose:
             logging.info(f"EasyCache [verbose] - output_change_rate: {output_change_rate}")
@@ -143,7 +143,7 @@ def lazycache_predict_noise_wrapper(executor, *args, **kwargs):
             easycache.approx_output_change_rates.append(approx_output_change_rate.item())
             if easycache.verbose:
                 logging.info(f"LazyCache [verbose] - approx_output_change_rate: {approx_output_change_rate}")
-        if input_change is not None:
+        if input_change is not None and input_change > 0:
             easycache.relative_transformation_rate = output_change / input_change
         if easycache.verbose:
             logging.info(f"LazyCache [verbose] - output_change_rate: {output_change_rate}")

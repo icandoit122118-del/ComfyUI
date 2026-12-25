@@ -261,7 +261,8 @@ class MOSSImage(nn.Module):
             pe[:, start:] = torch.cat([comfy.ldm.flux.math.rope(ids[:, start:, i], d, 10000) for i, d in enumerate(self.rope_axes_dim)], dim=-3)
         out = pe.unsqueeze(1).transpose(1, 2).contiguous()
         if use_cache:
-            self._rope_cache.insert(0, (cache_key, out.detach()))
+            out = out.detach()
+            self._rope_cache.insert(0, (cache_key, out))
             if len(self._rope_cache) > 2:
                 self._rope_cache.pop()
         return out

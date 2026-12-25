@@ -61,7 +61,7 @@ def fused_norm_served(device, dtype):
     if ck is None or device.type != "cuda":
         return False
     if torch.version.hip:
-        return dtype == torch.float16 and ck.registry.get_constraints("hip", "fp16_conv3d") is not None
+        return dtype in (torch.float16, torch.bfloat16) and ck.registry.get_constraints("hip", "fp16_conv3d") is not None
     return dtype in (torch.float16, torch.bfloat16)
 
 
