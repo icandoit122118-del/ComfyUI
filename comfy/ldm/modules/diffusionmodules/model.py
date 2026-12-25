@@ -111,7 +111,7 @@ def padded_conv(padded, weight, bias):
 
 def conv_weight(weight, x):
     # the ROCm kitchen conv accumulates in fp32, so it needs no fp16-accumulation opt-in
-    if comfy.ops._fp16_linear_wanted(x) or (torch.version.hip and x.dtype == torch.float16):
+    if comfy.ops._fp16_linear_wanted(x) or (torch.version.hip and x.dtype in (torch.float16, torch.bfloat16)):
         return weight.unsqueeze(2).contiguous(memory_format=torch.channels_last_3d)
     return weight
 

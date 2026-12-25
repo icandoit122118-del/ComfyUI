@@ -1678,7 +1678,7 @@ class SAM31Tracker(nn.Module):
 
         # Prefetch next frame's backbone on a separate CUDA stream
         backbone_stream = None
-        if comfy.model_management.is_device_cuda(device):
+        if comfy.model_management.is_device_cuda(device) and comfy.model_management.get_total_memory(device) > 10 * (1024 ** 3):
             backbone_stream = comfy.model_management.get_data_stream(device)
         prefetch = backbone_stream is not None
         cur_bb = self._compute_backbone_frame(backbone_fn, _prep_frame(images, slice(0, 1), device, dt, size), frame_idx=0)

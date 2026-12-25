@@ -71,10 +71,14 @@ class WanSelfAttention(nn.Module):
 
         def qkv_fn_q(x):
             q = self.norm_q(self.q(x)).view(b, s, n, d)
+            if not comfy.model_management.in_training and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and hasattr(comfy.quant_ops.ck, "apply_rope1_"):
+                return comfy.quant_ops.ck.apply_rope1_(q, freqs)
             return apply_rope1(q, freqs)
 
         def qkv_fn_k(x):
             k = self.norm_k(self.k(x)).view(b, s, n, d)
+            if not comfy.model_management.in_training and k.is_cuda and k.dtype in (torch.float16, torch.bfloat16) and hasattr(comfy.quant_ops.ck, "apply_rope1_"):
+                return comfy.quant_ops.ck.apply_rope1_(k, freqs)
             return apply_rope1(k, freqs)
 
         #These two are VRAM hogs, so we want to do all of q computation and
@@ -544,6 +548,7 @@ class WanModel(torch.nn.Module):
             self.ref_conv = operations.Conv2d(in_dim_ref_conv, dim, kernel_size=patch_size[1:], stride=patch_size[1:], device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
         else:
             self.ref_conv = None
+        self._rope_cache = []
 
     def forward_orig(
         self,
@@ -667,6 +672,14 @@ class WanModel(torch.nn.Module):
         h_start = 0
         w_start = 0
         rope_options = transformer_options.get("rope_options", None)
+        cache_key = None
+        if not comfy.model_management.in_training and rope_options is None:
+            cache_key = (t, h, w, t_start, steps_t, steps_h, steps_w, str(device), dtype, source_id)
+            for idx, (rk, rv) in enumerate(self._rope_cache):
+                if rk == cache_key:
+                    if idx != 0:
+                        self._rope_cache.insert(0, self._rope_cache.pop(idx))
+                    return rv
         if rope_options is not None:
             t_len = (t_len - 1.0) * rope_options.get("scale_t", 1.0) + 1.0
             h_len = (h_len - 1.0) * rope_options.get("scale_y", 1.0) + 1.0
@@ -690,6 +703,11 @@ class WanModel(torch.nn.Module):
             pos = torch.tensor([[float(source_id)]], device=freqs.device, dtype=torch.float32)
             id_rot = rope(pos, d, self.rope_embedder.theta).reshape(1, 1, 1, d // 2, 2, 2).to(freqs.dtype)
             freqs = torch.einsum('...ij,...jk->...ik', freqs, id_rot)
+        if cache_key is not None:
+            freqs = freqs.detach()
+            self._rope_cache.insert(0, (cache_key, freqs))
+            if len(self._rope_cache) > 2:
+                self._rope_cache.pop()
         return freqs
 
     def forward(self, x, timestep, context, clip_fea=None, time_dim_concat=None, transformer_options={}, **kwargs):

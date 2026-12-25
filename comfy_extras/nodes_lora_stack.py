@@ -19,11 +19,18 @@ _NON_BODY_PARTS = (
     ".time_embedding.",
     ".shared_block_modulation.",
     ".video_head_modulation.",
+    ".first.",
+    ".tmlp.",
+    ".tproj.",
+    ".last.linear.",
 )
 BODY_SLIDER_PRESETS = (
     "auto_body_face_lock",
     "krea2_mid_body_14_21",
     "moss_body_14_35",
+    "krea2_face_only_0_13",
+    "krea2_outer_no_body",
+    "moss_style_outer_no_body",
     "drop_text_fusion_only",
     "custom_range",
 )
@@ -41,6 +48,7 @@ def filter_lora_loaded_keys(
     drop_text_fusion: bool = True,
 ) -> dict:
     """Filter mapped LoRA keys so body sliders do not touch text fusion or face/structure blocks."""
+    skip_range = None
     if preset == "auto_body_face_lock":
         max_layer_idx = -1
         has_layers = False
@@ -60,6 +68,14 @@ def filter_lora_loaded_keys(
         lo, hi, drop_tf, drop_non_body, filter_blocks = 14, 21, True, True, True
     elif preset == "moss_body_14_35":
         lo, hi, drop_tf, drop_non_body, filter_blocks = 14, 35, True, True, True
+    elif preset == "krea2_face_only_0_13":
+        lo, hi, drop_tf, drop_non_body, filter_blocks = 0, 13, False, True, True
+    elif preset == "krea2_outer_no_body":
+        lo, hi, drop_tf, drop_non_body, filter_blocks = 0, 10**6, True, True, True
+        skip_range = (14, 21)
+    elif preset == "moss_style_outer_no_body":
+        lo, hi, drop_tf, drop_non_body, filter_blocks = 0, 10**6, True, True, True
+        skip_range = (14, 35)
     elif preset == "drop_text_fusion_only":
         lo, hi, drop_tf, drop_non_body, filter_blocks = 0, 10**6, True, False, False
     elif preset == "custom_range":
@@ -78,10 +94,16 @@ def filter_lora_loaded_keys(
         if filter_blocks:
             m = _BLOCK_INDEX_RE.search(kn)
             if m is None:
-                continue
-            idx = int(m.group(1))
-            if idx < lo or idx > hi:
-                continue
+                if not drop_tf and any(p in kn for p in _TEXT_FUSION_PARTS):
+                    pass
+                else:
+                    continue
+            else:
+                idx = int(m.group(1))
+                if idx < lo or idx > hi:
+                    continue
+                if skip_range is not None and skip_range[0] <= idx <= skip_range[1]:
+                    continue
         filtered[k] = v
     return filtered
 

@@ -1467,13 +1467,15 @@ def get_cast_buffer(offload_stream, device, size, ref):
             synchronize()
             del STREAM_CAST_BUFFERS[offload_stream]
             del cast_buffer
-            soft_empty_cache()
+            if is_device_cuda(device):
+                torch.cuda.empty_cache()
+        alloc_size = ((size + (16 << 20) - 1) & ~((16 << 20) - 1)) if size > (50 << 20) else size
         with wf_context:
-            cast_buffer = torch.empty((size), dtype=torch.int8, device=device)
+            cast_buffer = torch.empty((alloc_size), dtype=torch.int8, device=device)
             STREAM_CAST_BUFFERS[offload_stream] = cast_buffer
 
-        if  size > LARGEST_CASTED_WEIGHT[1]:
-            LARGEST_CASTED_WEIGHT = (ref, size)
+        if alloc_size > LARGEST_CASTED_WEIGHT[1]:
+            LARGEST_CASTED_WEIGHT = (ref, alloc_size)
 
     return cast_buffer
 
@@ -1542,6 +1544,9 @@ def reset_cast_buffers():
 
     LARGEST_CASTED_WEIGHT = (None, 0)
     LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
+    has_dyn = any(lm.model is not None and lm.model.is_dynamic() for lm in current_loaded_models)
+    if not (STREAM_CAST_BUFFERS or STREAM_AIMDO_CAST_BUFFERS or DIRTY_MMAPS or CROSS_STEP_STATE or has_dyn):
+        return
     for offload_stream in set(STREAM_CAST_BUFFERS) | set(STREAM_AIMDO_CAST_BUFFERS):
         if offload_stream is not None:
             offload_stream.synchronize()
@@ -1574,7 +1579,8 @@ def reset_cast_buffers():
 
     STREAM_CAST_BUFFERS.clear()
     STREAM_AIMDO_CAST_BUFFERS.clear()
-    soft_empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 def new_stream(device):
     if is_device_cuda(device):

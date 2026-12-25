@@ -76,6 +76,8 @@ class MOSSImageControl(io.ComfyNode):
 
     @classmethod
     def execute(cls, positive, negative, vae, color_map=None, depth_map=None, strength=1.0, start_percent=0.0, end_percent=1.0) -> io.NodeOutput:
+        if strength == 0.0 or start_percent >= end_percent:
+            return io.NodeOutput(positive, negative)
         latents = [vae.encode(m[:, :, :, :3]) if m is not None else None for m in (color_map, depth_map)]
         ref = next((latent for latent in latents if latent is not None), None)
         if ref is None:
@@ -122,13 +124,24 @@ class TextEncodeMOSSImageEdit(io.ComfyNode):
     @classmethod
     def execute(cls, clip, prompt, edit_format, images, vae=None, image_strength=1.0) -> io.NodeOutput:
         method, vision = EDIT_FORMATS[edit_format]
-        images = [images[name] for name in sorted(images) if images[name] is not None]
+        def _img_sort_key(name: str):
+            m = re.search(r"(\d+)$", name)
+            return (0, int(m.group(1)), name) if m else (1, 0, name)
+        images = [images[name] for name in sorted(images, key=_img_sort_key) if images[name] is not None]
         vl = []
         if (vision or vae is None) and image_strength > 0:
+            qwen_model = getattr(getattr(clip, "cond_stage_model", None), "qwen35_9b", None)
+            qwen_tf = getattr(qwen_model, "transformer", None)
+            if qwen_tf is not None and getattr(qwen_tf, "visual", None) is None:
+                raise RuntimeError(
+                    "MOSS-Image vision tower가 비활성화됨(disabled). "
+                    "COMFY_MOSS_KEEP_VISUAL=1 환경변수로 ComfyUI를 재시작하거나 "
+                    "edit_format='Moss-Image-Edit'(+VAE) 또는 image_strength=0을 사용하세요."
+                )
             # the text encoder sees each reference downscaled to at most 384x384 pixels, after a "Picture N:" marker
             for image in images:
                 scale = min(1.0, math.sqrt(384 * 384 / (image.shape[1] * image.shape[2])))
-                vl.append(comfy.utils.common_upscale(image.movedim(-1, 1), round(image.shape[2] * scale), round(image.shape[1] * scale), "area", "disabled").movedim(1, -1))
+                vl.append(comfy.utils.common_upscale(image.movedim(-1, 1), max(1, round(image.shape[2] * scale)), max(1, round(image.shape[1] * scale)), "area", "disabled").movedim(1, -1))
             prompt = "".join("Picture {}: <|vision_start|><|image_pad|><|vision_end|>".format(i + 1) for i in range(len(vl))) + prompt
         tokens = clip.tokenize(prompt, images=vl)
         conditioning = clip.encode_from_tokens_scheduled(tokens)

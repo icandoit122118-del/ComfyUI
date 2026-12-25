@@ -541,12 +541,35 @@ class GatedAttention(nn.Module):
         xq, gate = qg[..., :self.head_dim], qg[..., self.head_dim:]
         gate = gate.reshape(batch_size, seq_length, -1)  # [B, seq, inner_size]
 
-        xq = self.q_norm(xq).transpose(1, 2)  # [B, heads, seq, head_dim]
-        xk = self.k_norm(xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        xk = xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim)
         xv = xv.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
-
-        # Apply partial RoPE
-        xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
+        if (
+            not comfy.model_management.in_training
+            and xq.is_cuda
+            and xq.dtype in (torch.float16, torch.bfloat16)
+            and not getattr(self.q_norm, "add", False)
+            and not getattr(self.k_norm, "add", False)
+            and hasattr(comfy_kitchen, "rms_rope_split_half_")
+        ):
+            xq = xq.transpose(1, 2)
+            xk = xk.transpose(1, 2)
+            mat = rope_matrix(freqs_cis)
+            if mat.ndim == 5:
+                mat = mat.unsqueeze(0)
+            if mat.is_cuda:
+                xq, xk = comfy_kitchen.rms_rope_split_half_(
+                    xq, xk, mat, self.q_norm.scale(), self.k_norm.scale(),
+                    self.q_norm.eps, rot_dim=self.rotary_dim,
+                )
+            else:
+                xq = self.q_norm(xq)
+                xk = self.k_norm(xk)
+                xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
+        else:
+            xq = self.q_norm(xq).transpose(1, 2)  # [B, heads, seq, head_dim]
+            xk = self.k_norm(xk).transpose(1, 2)
+            # Apply partial RoPE
+            xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
 
         # KV cache
         present_key_value = past_key_value

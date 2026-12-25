@@ -1535,12 +1535,13 @@ class VAE:
             if self.handles_tiling and dims in (2, 3):
                 output = self._decode_tiled_owned(samples, **self._owned_tiled_args(tile_x, tile_y, overlap, tile_t, overlap_t))
             elif dims == 1 or self.extra_1d_channel is not None:
-                args.pop("tile_y")
+                args.pop("tile_y", None)
                 output = self.decode_tiled_1d(samples, **args)
             elif dims == 2:
                 output = self.decode_tiled_(samples, **args)
             elif dims == 3:
-                spatial_overlap = overlap if overlap is not None else 64
+                eff_tile = min(tile_x if tile_x is not None else 32, tile_y if tile_y is not None else 32)
+                spatial_overlap = overlap if overlap is not None else max(1, eff_tile // 4)
                 if overlap_t is None:
                     args["overlap"] = (1, spatial_overlap, spatial_overlap)
                 else:
@@ -1620,7 +1621,14 @@ class VAE:
             else:
                 pixel_samples = pixel_samples.unsqueeze(2)
 
-        memory_used = self.memory_used_encode(pixel_samples.shape, self.vae_dtype)  # TODO: calculate mem required for tile
+        default_tile = 256 if dims == 3 else 512
+        est_shape = self._tile_bounded_shape(
+            pixel_samples.shape,
+            tile_x if tile_x is not None else default_tile,
+            tile_y if tile_y is not None else default_tile,
+            tile_t,
+        )
+        memory_used = self.memory_used_encode(est_shape, self.vae_dtype)
         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
 
         args = {}
@@ -1633,7 +1641,7 @@ class VAE:
 
         with model_management.cuda_device_context(self.device):
             if dims == 1:
-                args.pop("tile_y")
+                args.pop("tile_y", None)
                 samples = self.encode_tiled_1d(pixel_samples, **args)
             elif dims == 2:
                 samples = self.encode_tiled_(pixel_samples, **args)

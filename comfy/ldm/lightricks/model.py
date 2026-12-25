@@ -362,9 +362,15 @@ def apply_rotary_emb_qk(q, k, freqs_cis):
     q = q.reshape(q.shape[0], q.shape[1], rotation_matrix.shape[2], -1)
     k = k.reshape(k.shape[0], k.shape[1], rotation_matrix.shape[2], -1)
     if split_pe:
-        q, k = comfy.quant_ops.ck.apply_rope_split_half(q, k, rotation_matrix)
+        if q.is_cuda and hasattr(comfy.quant_ops.ck, "apply_rope_split_half_"):
+            q, k = comfy.quant_ops.ck.apply_rope_split_half_(q, k, rotation_matrix)
+        else:
+            q, k = comfy.quant_ops.ck.apply_rope_split_half(q, k, rotation_matrix)
     else:
-        q, k = comfy.quant_ops.ck.apply_rope(q, k, rotation_matrix)
+        if q.is_cuda and hasattr(comfy.quant_ops.ck, "apply_rope_"):
+            q, k = comfy.quant_ops.ck.apply_rope_(q, k, rotation_matrix)
+        else:
+            q, k = comfy.quant_ops.ck.apply_rope(q, k, rotation_matrix)
     return q.reshape(q_shape), k.reshape(k_shape)
 
 
@@ -563,8 +569,11 @@ class BasicTransformerBlock(nn.Module):
         else:
             x += self.attn2(x, context=context, mask=attention_mask, transformer_options=transformer_options)
 
-        y = comfy.ldm.common_dit.rms_norm(x)
-        y = torch.addcmul(y, y, scale_mlp).add_(shift_mlp)
+        if comfy.model_management.in_training:
+            y = comfy.ldm.common_dit.rms_norm(x)
+            y = torch.addcmul(y, y, scale_mlp).add_(shift_mlp)
+        else:
+            y = comfy.quant_ops.ck.rms_adaln(x, scale_mlp, shift_mlp)
         x.addcmul_(self.ff(y), gate_mlp)
 
         return x

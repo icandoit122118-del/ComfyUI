@@ -270,7 +270,14 @@ class GeometryEncoder(nn.Module):
         boxes_xyxy = box_cxcywh_to_xyxy(boxes)
         scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device)
         boxes_scaled = boxes_xyxy * scale
-        sampled = roi_align(img_feat_2d, boxes_scaled.view(-1, 4).split(N), self.roi_size)
+        if img_feat_2d.dtype == torch.bfloat16:
+            sampled = roi_align(
+                img_feat_2d.float(),
+                boxes_scaled.float().view(-1, 4).split(N),
+                self.roi_size,
+            ).to(img_feat_2d.dtype)
+        else:
+            sampled = roi_align(img_feat_2d, boxes_scaled.view(-1, 4).split(N), self.roi_size)
         proj = self.boxes_pool_project(sampled).view(B, N, -1)  # Conv2d(roi_size) -> [B*N, C, 1, 1] -> [B, N, C]
         embed = embed + proj
         # Positional encoding of box center + size
