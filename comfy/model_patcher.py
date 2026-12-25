@@ -1209,6 +1209,7 @@ class ModelPatcher:
                 mem_counter += move_weight_functions(m, device_to)
 
             load_completely.sort(reverse=True)
+            any_patched = False
             for x in load_completely:
                 n = x[1]
                 m = x[2]
@@ -1226,11 +1227,13 @@ class ModelPatcher:
                     if key in self.patches:
                         patched = True
                     self.patch_weight_to_device(key, device_to=device_to)
-                if patched and comfy.model_management.is_device_cuda(device_to):
-                    torch.cuda.synchronize()
+                if patched:
+                    any_patched = True
 
                 logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
                 m.comfy_patched_weights = True
+            if any_patched and comfy.model_management.is_device_cuda(device_to):
+                torch.cuda.synchronize()
 
             for x in load_completely:
                 x[2].to(device_to)
@@ -1371,6 +1374,9 @@ class ModelPatcher:
                     bias_key = "{}.bias".format(n)
                     if move_weight:
                         cast_weight = self.force_cast_weights
+                        combined = getattr(m, "_combined_linear", None)
+                        if combined is not None and getattr(combined, "_resident_weight", None) is not None:
+                            combined.unprepare_resident(clone_slices=True)
                         self._untile_resident_int8_module(m)
                         m.to(device_to)
                         module_mem += move_weight_functions(m, device_to)

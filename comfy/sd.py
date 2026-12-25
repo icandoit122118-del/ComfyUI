@@ -1540,10 +1540,11 @@ class VAE:
             elif dims == 2:
                 output = self.decode_tiled_(samples, **args)
             elif dims == 3:
+                spatial_overlap = overlap if overlap is not None else 64
                 if overlap_t is None:
-                    args["overlap"] = (1, overlap, overlap)
+                    args["overlap"] = (1, spatial_overlap, spatial_overlap)
                 else:
-                    args["overlap"] = (max(1, overlap_t), overlap, overlap)
+                    args["overlap"] = (max(1, overlap_t), spatial_overlap, spatial_overlap)
                 if tile_t is not None:
                     args["tile_t"] = max(2, tile_t)
 
