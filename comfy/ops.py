@@ -1179,6 +1179,15 @@ def _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_
         )
 
 
+def _bypass_allows_combined(linear):
+    if not linear.comfy_force_forward:
+        return True
+    return bool(
+        getattr(linear, "_comfy_bypass_only_force", False)
+        and getattr(linear, "_comfy_bypass_hook", None) is not None
+    )
+
+
 class CombinedLinear:
     """A residency-scoped combination of consecutive VBAR linears, not a parameter-owning module.
 
@@ -1201,6 +1210,7 @@ class CombinedLinear:
         self._v_weight = None
         self._resident_weight = None
         self._resident_ptrs = None
+        self._bypass_plan_cache = None
         for linear in self.linears:
             linear._combined_linear = self
 
@@ -1211,7 +1221,7 @@ class CombinedLinear:
                 or os.environ.get("COMFY_DISABLE_RESIDENT_COMBINED_LINEAR") == "1"):
             return False
         for s, (qp, sp) in zip(self.linears, self._resident_ptrs):
-            if s._full_precision_mm or s.comfy_force_forward or _has_linear_cast_hooks(s):
+            if s._full_precision_mm or not _bypass_allows_combined(s) or _has_linear_cast_hooks(s):
                 return False
             w = getattr(s, "weight", None)
             if not isinstance(w, QuantizedTensor) or w._qdata.data_ptr() != qp or w._params.scale.data_ptr() != sp:
@@ -1219,6 +1229,7 @@ class CombinedLinear:
         return True
 
     def unprepare_resident(self, clone_slices=True):
+        self._bypass_plan_cache = None
         if self._resident_weight is None:
             self._resident_ptrs = None
             return
@@ -1255,7 +1266,7 @@ class CombinedLinear:
 
         for s in self.linears:
             if (not isinstance(s, MixedPrecisionOp) or s.bias is not None
-                    or s._full_precision_mm or s.comfy_force_forward or _has_linear_cast_hooks(s)):
+                    or s._full_precision_mm or not _bypass_allows_combined(s) or _has_linear_cast_hooks(s)):
                 return False
             w = getattr(s, "weight", None)
             if (not isinstance(w, QuantizedTensor)
@@ -1343,30 +1354,117 @@ class CombinedLinear:
         for s in self.linears:
             s._v_weight = None
 
+    def _get_combined_bypass_plan(self, device, dtype, in_features):
+        from comfy.weight_adapter.bypass import has_custom_bypass
+
+        active = []
+        member_offset = 0
+        for s in self.linears:
+            w = getattr(s, "weight", None)
+            rows = w._params.orig_shape[0] if isinstance(w, QuantizedTensor) else w.shape[0]
+            hook = getattr(s, "_comfy_bypass_hook", None)
+            if hook is not None:
+                for adapter, _, sub_offset in hook.entries:
+                    if has_custom_bypass(adapter) or not hook._is_fusable_linear_lora(adapter):
+                        return None
+                    if adapter.weights[1].shape[1] != in_features:
+                        return None
+                    start = member_offset + (0 if sub_offset is None else sub_offset[1])
+                    size = rows if sub_offset is None else sub_offset[2]
+                    active.append((adapter, start, size))
+            member_offset += rows
+
+        key = (
+            device,
+            dtype,
+            in_features,
+            tuple((id(a), float(getattr(a, "multiplier", 1.0)), st, sz) for a, st, sz in active),
+        )
+        if self._bypass_plan_cache is not None and self._bypass_plan_cache[0] == key:
+            return self._bypass_plan_cache[1]
+
+        groups = {}
+        for adapter, start, size in active:
+            up, down, alpha = adapter.weights[:3]
+            rank = down.shape[0]
+            scale = ((float(alpha) / rank) if alpha is not None else 1.0) * float(getattr(adapter, "multiplier", 1.0))
+            if scale == 0.0:
+                continue
+            down_t = down.to(device=device, dtype=dtype)
+            up_scaled = (up.to(device=device, dtype=torch.float32) * scale).to(dtype=dtype)
+            groups.setdefault((start, size), []).append((down_t, up_scaled))
+
+        if not groups:
+            plan = (None, ())
+            self._bypass_plan_cache = (key, plan)
+            return plan
+
+        all_downs = []
+        slices = []
+        r0 = 0
+        for (start, size), pairs in groups.items():
+            group_ups = []
+            for down_t, up_scaled in pairs:
+                all_downs.append(down_t)
+                group_ups.append(up_scaled)
+            r1 = r0 + sum(d.shape[0] for d, _ in pairs)
+            up_cat = group_ups[0].contiguous() if len(group_ups) == 1 else torch.cat(group_ups, dim=1).contiguous()
+            slices.append((start, size, r0, r1, up_cat))
+            r0 = r1
+
+        down_all = all_downs[0].contiguous() if len(all_downs) == 1 else torch.cat(all_downs, dim=0).contiguous()
+        plan = (down_all, tuple(slices))
+        self._bypass_plan_cache = (key, plan)
+        return plan
+
+    def _apply_combined_bypass_plan(self, x, out, plan):
+        down_all, slices = plan
+        if down_all is None:
+            return out
+        hidden_all = torch.nn.functional.linear(x, down_all)
+        total_rank = hidden_all.shape[-1]
+        for start, size, r0, r1, up_cat in slices:
+            h = hidden_all if (r0 == 0 and r1 == total_rank) else hidden_all[..., r0:r1]
+            out.narrow(-1, start, size).add_(torch.nn.functional.linear(h, up_cat))
+        return out
+
     def forward(self, x):
         return self.linear_input_act(x, None)
 
     def linear_input_act(self, x, input_act, act_weight=None, act_eps=0.0,
                          residual=None, residual_scale=None):
         run_every_op()
+        has_bypass = any(getattr(s, "_comfy_bypass_hook", None) is not None for s in self.linears)
+        bypass_plan = None
+        if has_bypass:
+            if (input_act is not None or residual is not None
+                    or comfy.model_management.in_training or torch.is_grad_enabled()):
+                return NotImplemented
+            bypass_plan = self._get_combined_bypass_plan(x.device, x.dtype, x.shape[-1])
+            if bypass_plan is None:
+                return NotImplemented
         if self._v_weight is not None:
             if self._v is not None and not hasattr(self.linears[0], "_prefetch"):
                 return NotImplemented
             if self._full_precision_mm:
-                x = _eager_input_act(x, input_act, act_weight, act_eps)
-                out = torch.nn.functional.linear(x, self._v_weight.to(dtype=x.dtype).dequantize())
-                return _linear_residual(out, residual, residual_scale)
-            return _try_quantized_linear_input_act(x, self._v_weight, None, input_act, act_weight, act_eps,
-                                                   residual, residual_scale)
+                x_in = _eager_input_act(x, input_act, act_weight, act_eps)
+                out = torch.nn.functional.linear(x_in, self._v_weight.to(dtype=x.dtype).dequantize())
+                out = _linear_residual(out, residual, residual_scale)
+                return out if bypass_plan is None else self._apply_combined_bypass_plan(x, out, bypass_plan)
+            out = _try_quantized_linear_input_act(x, self._v_weight, None, input_act, act_weight, act_eps,
+                                                  residual, residual_scale)
+            if out is NotImplemented or bypass_plan is None:
+                return out
+            return self._apply_combined_bypass_plan(x, out, bypass_plan)
         if (self._resident_valid()
                 and self._resident_weight._qdata.device == x.device
                 and self._resident_weight.dtype == x.dtype):
             out = _try_quantized_linear_input_act(x, self._resident_weight, None, input_act, act_weight, act_eps,
-                                                   residual, residual_scale)
-            if out is not NotImplemented:
-                return out
-            x_in = _eager_input_act(x, input_act, act_weight, act_eps)
-            return _linear_residual(torch.nn.functional.linear(x_in, self._resident_weight, None), residual, residual_scale)
+                                                  residual, residual_scale)
+            if out is NotImplemented:
+                x_in = _eager_input_act(x, input_act, act_weight, act_eps)
+                out = _linear_residual(torch.nn.functional.linear(x_in, self._resident_weight, None), residual, residual_scale)
+            return out if bypass_plan is None else self._apply_combined_bypass_plan(x, out, bypass_plan)
         return NotImplemented
 
 

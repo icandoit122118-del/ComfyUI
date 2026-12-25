@@ -43,19 +43,28 @@ class LoadLoraModel(io.ComfyNode):
                     tooltip="Each row applies one LoRA to the model.",
                     group_name="LoRA",
                 ),
+                io.Boolean.Input(
+                    "bypass",
+                    default=False,
+                    optional=True,
+                    tooltip="Run LoRAs in fused bypass mode without modifying or requantizing base weights (best for INT4/INT8 models and multi-slider stacks).",
+                ),
             ],
             outputs=[io.Model.Output(tooltip="The modified diffusion model.")],
         )
 
     @classmethod
-    def execute(cls, model, loras: list[dict]) -> io.NodeOutput:
+    def execute(cls, model, loras: list[dict], bypass: bool = False) -> io.NodeOutput:
         for row in loras:
             lora_name = row.get("lora_name")
             strength = row["strength"]
             if not lora_name or not row["enabled"] or strength == 0:
                 continue
             lora, metadata = _load_lora_file(lora_name)
-            model, _ = comfy.sd.load_lora_for_models(model, None, lora, strength, 0, lora_metadata=metadata)
+            if bypass:
+                model, _ = comfy.sd.load_bypass_lora_for_models(model, None, lora, strength, 0)
+            else:
+                model, _ = comfy.sd.load_lora_for_models(model, None, lora, strength, 0, lora_metadata=metadata)
         return io.NodeOutput(model)
 
 
