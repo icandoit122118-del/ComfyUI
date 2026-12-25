@@ -233,3 +233,19 @@ def test_krea2_and_wan_rope_cache_init():
     assert "self._rope_cache = []" in src_w
     assert "apply_rope1_" in src_w
     assert os.path.isfile("/home/dongseop/AI/ComfyUI/custom_nodes/ComfyUI-GGUF/dequant.py")
+
+
+def test_rife_ifnet_resconv_aligns_beta_dtype_and_warp_grid_device():
+    from comfy_extras.frame_interpolation_models.ifnet import IFNet, ResConv
+
+    block = ResConv(4, dtype=torch.float32)
+    block.conv.to(dtype=torch.float16)
+    x = torch.randn(1, 4, 8, 8, dtype=torch.float16)
+    out = block(x)
+    assert out.shape == x.shape and out.dtype == x.dtype
+
+    net = IFNet()
+    net._build_warp_grids(8, 8, torch.device("cpu"))
+    assert net._warp_grids[(8, 8)][0].device == torch.device("cpu")
+    net._build_warp_grids(8, 8, torch.device("cpu"))
+    assert (8, 8) in net._warp_grids
