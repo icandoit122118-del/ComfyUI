@@ -1034,12 +1034,11 @@ class ModelPatcher:
 
     def _non_dynamic_load_priority(self, n, m, module_mem):
         # Load active transformer layers before large host-row-capable embeddings,
-        # auxiliary vision towers, and timestep-independent text embedders.
+        # auxiliary vision towers, and timestep-independent text embedders/adapters.
         if self._is_host_row_embedding(n, m, module_mem):
             return 0
-        if n == "visual" or n.startswith("visual.") or ".visual." in n:
-            return 0
-        if n == "text_embedder" or n.startswith("text_embedder.") or ".text_embedder." in n:
+        parts = n.split(".")
+        if any(p in ("visual", "text_embedder", "txtfusion", "txtmlp") for p in parts):
             return 0
         return 1
 
