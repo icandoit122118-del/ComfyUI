@@ -69,7 +69,10 @@ def attention(q, k, v, q_norm, k_norm, pe, heads, comfy_attention, transformer_o
     else:
         q_scale, _, q_stream = comfy.ops.cast_bias_weight(q_norm, q, offloadable=True)
         k_scale, _, k_stream = comfy.ops.cast_bias_weight(k_norm, k, offloadable=True)
-        q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, pe, q_scale, k_scale, q_norm.eps)
+        if not torch.is_grad_enabled() and hasattr(comfy.quant_ops.ck, "rms_rope_split_half_"):
+            comfy.quant_ops.ck.rms_rope_split_half_(q, k, pe, q_scale, k_scale, q_norm.eps)
+        else:
+            q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, pe, q_scale, k_scale, q_norm.eps)
         comfy.ops.uncast_bias_weight(q_norm, q_scale, None, q_stream)
         comfy.ops.uncast_bias_weight(k_norm, k_scale, None, k_stream)
     q, k = q.flatten(2), k.flatten(2)
@@ -135,6 +138,7 @@ class Block(nn.Module):
         # repacked files fuse q/k/v: one GEMM and one activation quantization instead of three
         names = ("qkv", "o") if fused_qkv else ("q", "k", "v", "o")
         self.proj = nn.ModuleDict({name: operations.Linear(dim, 3 * dim if name == "qkv" else dim, bias=False, dtype=dtype, device=device) for name in names})
+        self.combined_qkv = None if fused_qkv else comfy.ops.CombinedLinear((self.proj["q"], self.proj["k"], self.proj["v"]))
         self.proj["ffn_up_gate"] = operations.Linear(dim, 2 * ffn_dim, bias=False, dtype=dtype, device=device)
         self.proj["ffn_down"] = operations.Linear(ffn_dim, dim, bias=False, dtype=dtype, device=device)
 
@@ -144,7 +148,11 @@ class Block(nn.Module):
         if self.fused_qkv:
             q, k, v = self.proj["qkv"](y).chunk(3, dim=-1)
         else:
-            q, k, v = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
+            qkv = self.combined_qkv.forward(y)
+            if qkv is not NotImplemented:
+                q, k, v = qkv.chunk(3, dim=-1)
+            else:
+                q, k, v = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
         del y
         out = attention(q, k, v, self.q_norm, self.k_norm, pe, self.num_heads, self.comfy_attention, transformer_options, ref_kv, kv_out, mask)
         del q, k, v
@@ -172,9 +180,11 @@ class MOSSImage(nn.Module):
         self.final_linear_video = operations.Linear(dim, latent_channels, bias=False, dtype=dtype, device=device)
         self.video_head_modulation = operations.Linear(dim, 2 * dim, dtype=dtype, device=device)
         self._text_embed_cache = []
+        self._rope_cache = []
 
     def clear_text_embedder_cache(self):
         self._text_embed_cache.clear()
+        self._rope_cache.clear()
 
     def _run_text_embedder(self, context, text_pe, transformer_options, text_mask):
         # text_embedder (456 MiB BF16) is timestep-independent; cache up to 2 exact entries (cond/uncond)
@@ -217,6 +227,21 @@ class MOSSImage(nn.Module):
         rope_options = transformer_options.get("rope_options", {})
         # NTK-aware axis scales, zero collapses the axis
         scales = (1.0, 1.0, rope_options.get("scale_y", 1.0), rope_options.get("scale_x", 1.0))
+        use_cache = not comfy.model_management.in_training and not torch.is_grad_enabled()
+        cache_key = (
+            h, w, text_len, str(device), scales,
+            rope_options.get("shift_t", 0.0),
+            rope_options.get("shift_y", 0.0),
+            rope_options.get("shift_x", 0.0),
+            tuple(tuple(s) for s in ref_shapes),
+            f_offset,
+        )
+        if use_cache:
+            for idx, (k, cached_pe) in enumerate(self._rope_cache):
+                if k == cache_key:
+                    if idx != 0:
+                        self._rope_cache.insert(0, self._rope_cache.pop(idx))
+                    return cached_pe
         n = h * w + text_len
         ids = torch.zeros(1, n + sum(rh * rw for rh, rw in ref_shapes), 4, device=device, dtype=torch.float32)
         ids[0, :h * w, 1] = text_len + f_offset + rope_options.get("shift_t", 0.0)
@@ -234,7 +259,12 @@ class MOSSImage(nn.Module):
         if len(ref_shapes) > 0:
             # the references keep the trained frequencies, Scale ROPE stretches only the generated image
             pe[:, start:] = torch.cat([comfy.ldm.flux.math.rope(ids[:, start:, i], d, 10000) for i, d in enumerate(self.rope_axes_dim)], dim=-3)
-        return pe.unsqueeze(1).transpose(1, 2).contiguous()
+        out = pe.unsqueeze(1).transpose(1, 2).contiguous()
+        if use_cache:
+            self._rope_cache.insert(0, (cache_key, out.detach()))
+            if len(self._rope_cache) > 2:
+                self._rope_cache.pop()
+        return out
 
     def preprocess_refs(self, refs, transformer_options={}):
         # references that attend only to each other at t = 0 depend on themselves alone: every block's keys and values for them
