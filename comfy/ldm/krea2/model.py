@@ -95,11 +95,17 @@ class SwiGLU(nn.Module):
         super().__init__()
         mlpdim = int(2 * features / 3) * multiplier
         mlpdim = multiple * ((mlpdim + multiple - 1) // multiple)
+        self.mlpdim = mlpdim
         self.gate = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.up = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
+        self.combined_gate_up = comfy.ops.CombinedLinear((self.gate, self.up))
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
+        combined = self.combined_gate_up.forward(x)
+        if combined is not NotImplemented:
+            gate, up = combined.split(self.mlpdim, dim=-1)
+            return self.down(F.silu(gate).mul_(up))
         return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
 
 
@@ -111,10 +117,14 @@ class Attention(nn.Module):
         self.heads = heads
         self.kvheads = kvheads if kvheads is not None else heads
         self.headdim = dim // self.heads
-        self.wq = operations.Linear(dim, self.headdim * self.heads, bias=bias, device=device, dtype=dtype)
-        self.wk = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
-        self.wv = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
+        self._q_dim = self.headdim * self.heads
+        self._kv_dim = self.headdim * self.kvheads
+        self._dim = dim
+        self.wq = operations.Linear(dim, self._q_dim, bias=bias, device=device, dtype=dtype)
+        self.wk = operations.Linear(dim, self._kv_dim, bias=bias, device=device, dtype=dtype)
+        self.wv = operations.Linear(dim, self._kv_dim, bias=bias, device=device, dtype=dtype)
         self.gate = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
+        self.combined_qkvg = comfy.ops.CombinedLinear((self.wq, self.wk, self.wv, self.gate))
         self.qknorm = QKNorm(self.headdim, device=device, dtype=dtype, operations=operations)
         self.wo = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
 
@@ -122,7 +132,11 @@ class Attention(nn.Module):
         transformer_patches = transformer_options.get("patches", {})
         has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        qkvg = self.combined_qkvg.forward(x)
+        if qkvg is not NotImplemented:
+            q, k, v, gate = qkvg.split((self._q_dim, self._kv_dim, self._kv_dim, self._dim), dim=-1)
+        else:
+            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
         b, seq_len, _ = q.shape
         q = q.view(b, seq_len, self.heads, self.headdim).transpose(1, 2)
         k = k.view(b, seq_len, self.kvheads, self.headdim).transpose(1, 2)

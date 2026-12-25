@@ -17,6 +17,7 @@
 """
 
 import math
+import os
 import torch
 import logging
 import contextlib
@@ -1198,8 +1199,127 @@ class CombinedLinear:
         self.linears = linears
         self._v = None
         self._v_weight = None
+        self._resident_weight = None
+        self._resident_ptrs = None
         for linear in self.linears:
             linear._combined_linear = self
+
+    def _resident_valid(self):
+        if (self._resident_weight is None or self._resident_ptrs is None
+                or comfy.model_management.in_training
+                or torch.is_grad_enabled()
+                or os.environ.get("COMFY_DISABLE_RESIDENT_COMBINED_LINEAR") == "1"):
+            return False
+        for s, (qp, sp) in zip(self.linears, self._resident_ptrs):
+            if s._full_precision_mm or s.comfy_force_forward or _has_linear_cast_hooks(s):
+                return False
+            w = getattr(s, "weight", None)
+            if not isinstance(w, QuantizedTensor) or w._qdata.data_ptr() != qp or w._params.scale.data_ptr() != sp:
+                return False
+        return True
+
+    def unprepare_resident(self, clone_slices=True):
+        if self._resident_weight is None:
+            self._resident_ptrs = None
+            return
+        shared_storage_ptr = self._resident_weight._qdata.untyped_storage().data_ptr()
+        shared_scale_ptr = self._resident_weight._params.scale.untyped_storage().data_ptr()
+        self._resident_weight = None
+        self._resident_ptrs = None
+        if clone_slices:
+            for s in self.linears:
+                w = getattr(s, "weight", None)
+                if not isinstance(w, QuantizedTensor):
+                    continue
+                q_shared = (w._qdata.untyped_storage().data_ptr() == shared_storage_ptr
+                            and w._qdata.untyped_storage().size() > w._qdata.numel() * w._qdata.element_size())
+                s_shared = (w._params.scale.untyped_storage().data_ptr() == shared_scale_ptr
+                            and w._params.scale.untyped_storage().size() > w._params.scale.numel() * w._params.scale.element_size())
+                if q_shared or s_shared:
+                    new_q = w._qdata.clone() if q_shared else w._qdata
+                    new_s = w._params.scale.clone() if s_shared else w._params.scale
+                    s.weight = torch.nn.Parameter(
+                        QuantizedTensor(new_q, w._layout_cls, dataclasses.replace(w._params, scale=new_s)),
+                        requires_grad=False,
+                    )
+
+    def prepare_resident(self, device):
+        if os.environ.get("COMFY_DISABLE_RESIDENT_COMBINED_LINEAR") == "1" or self._v_weight is not None:
+            return False
+        if len(self.linears) < 2:
+            return False
+        if self._resident_weight is not None:
+            if self._resident_valid() and self._resident_weight._qdata.device == device:
+                return True
+            self.unprepare_resident(clone_slices=True)
+
+        for s in self.linears:
+            if (not isinstance(s, MixedPrecisionOp) or s.bias is not None
+                    or s._full_precision_mm or s.comfy_force_forward or _has_linear_cast_hooks(s)):
+                return False
+            w = getattr(s, "weight", None)
+            if (not isinstance(w, QuantizedTensor)
+                    or not w._qdata.is_cuda or w._qdata.device != device
+                    or not w._qdata.is_contiguous() or w._qdata.ndim != 2
+                    or getattr(w._params, "transposed", False)
+                    or w._qdata.shape[0] != w._params.orig_shape[0]):
+                return False
+
+        w0 = self.linears[0].weight
+        p0 = w0._params
+        fmt0 = self.linears[0].quant_format
+        if fmt0 == "convrot_w4a4" and w0._layout_cls == "TensorCoreConvRotW4A4Layout":
+            cfg0 = (p0.convrot_groupsize, p0.quant_group_size, p0.linear_dtype)
+            for s in self.linears:
+                w = s.weight
+                p = w._params
+                if (s.quant_format != fmt0 or w._layout_cls != w0._layout_cls
+                        or p.orig_dtype != p0.orig_dtype or p.orig_shape[1] != p0.orig_shape[1]
+                        or w._qdata.shape[1] != w0._qdata.shape[1]
+                        or (p.convrot_groupsize, p.quant_group_size, p.linear_dtype) != cfg0
+                        or p.scale.numel() != p.orig_shape[0]
+                        or p.scale.ndim != p0.scale.ndim
+                        or not p.scale.is_cuda or p.scale.device != device
+                        or not p.scale.is_contiguous()):
+                    return False
+        elif fmt0 == "int8_tensorwise" and w0._layout_cls == "TensorWiseINT8Layout":
+            cfg0 = (getattr(p0, "convrot", False), getattr(p0, "convrot_groupsize", 256))
+            for s in self.linears:
+                w = s.weight
+                p = w._params
+                if (s.quant_format != fmt0 or w._layout_cls != w0._layout_cls
+                        or getattr(p, "tiled", False)
+                        or p.orig_dtype != p0.orig_dtype or p.orig_shape[1] != p0.orig_shape[1]
+                        or w._qdata.shape[1] != w0._qdata.shape[1]
+                        or (getattr(p, "convrot", False), getattr(p, "convrot_groupsize", 256)) != cfg0
+                        or p.scale.numel() != p.orig_shape[0]
+                        or p.scale.ndim != p0.scale.ndim
+                        or not p.scale.is_cuda or p.scale.device != device
+                        or not p.scale.is_contiguous()):
+                    return False
+        else:
+            return False
+
+        q_cat = torch.cat([s.weight._qdata for s in self.linears], dim=0)
+        s_cat = torch.cat([s.weight._params.scale for s in self.linears], dim=0)
+        offset = 0
+        for s in self.linears:
+            w = s.weight
+            rows = w._qdata.shape[0]
+            s_slice = s_cat[offset:offset + rows]
+            param = torch.nn.Parameter(
+                QuantizedTensor(q_cat[offset:offset + rows], w._layout_cls, dataclasses.replace(w._params, scale=s_slice)),
+                requires_grad=False,
+            )
+            # Parameter(...) triggers aten.detach which clones Params.scale; rebind so slices share s_cat directly.
+            param._params = dataclasses.replace(param._params, scale=s_slice)
+            s.weight = param
+            offset += rows
+        self._resident_weight = QuantizedTensor(
+            q_cat, w0._layout_cls, dataclasses.replace(p0, scale=s_cat, orig_shape=(offset, p0.orig_shape[1]))
+        )
+        self._resident_ptrs = tuple((s.weight._qdata.data_ptr(), s.weight._params.scale.data_ptr()) for s in self.linears)
+        return True
 
     def prepare(self, device):
         """Concatenate the members' resident weights in place; they are gone afterwards."""
@@ -1229,14 +1349,25 @@ class CombinedLinear:
     def linear_input_act(self, x, input_act, act_weight=None, act_eps=0.0,
                          residual=None, residual_scale=None):
         run_every_op()
-        if self._v_weight is None or (self._v is not None and not hasattr(self.linears[0], "_prefetch")):
-            return NotImplemented
-        if self._full_precision_mm:
-            x = _eager_input_act(x, input_act, act_weight, act_eps)
-            out = torch.nn.functional.linear(x, self._v_weight.to(dtype=x.dtype).dequantize())
-            return _linear_residual(out, residual, residual_scale)
-        return _try_quantized_linear_input_act(x, self._v_weight, None, input_act, act_weight, act_eps,
-                                               residual, residual_scale)
+        if self._v_weight is not None:
+            if self._v is not None and not hasattr(self.linears[0], "_prefetch"):
+                return NotImplemented
+            if self._full_precision_mm:
+                x = _eager_input_act(x, input_act, act_weight, act_eps)
+                out = torch.nn.functional.linear(x, self._v_weight.to(dtype=x.dtype).dequantize())
+                return _linear_residual(out, residual, residual_scale)
+            return _try_quantized_linear_input_act(x, self._v_weight, None, input_act, act_weight, act_eps,
+                                                   residual, residual_scale)
+        if (self._resident_valid()
+                and self._resident_weight._qdata.device == x.device
+                and self._resident_weight.dtype == x.dtype):
+            out = _try_quantized_linear_input_act(x, self._resident_weight, None, input_act, act_weight, act_eps,
+                                                   residual, residual_scale)
+            if out is not NotImplemented:
+                return out
+            x_in = _eager_input_act(x, input_act, act_weight, act_eps)
+            return _linear_residual(torch.nn.functional.linear(x_in, self._resident_weight, None), residual, residual_scale)
+        return NotImplemented
 
 
 def _has_linear_cast_hooks(linear):
