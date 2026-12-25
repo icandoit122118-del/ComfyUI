@@ -5,6 +5,7 @@ concatenated into one sequence and run through ``layers`` shared transformer blo
 AdaLN-single modulation, GQA + per-head QK-norm + sigmoid-gated attention, SwiGLU MLP, and 3-axis RoPE.
 """
 
+import os
 from typing import Optional
 
 import torch
@@ -15,10 +16,53 @@ from einops import rearrange
 import comfy.model_management
 import comfy.patcher_extension
 import comfy.ldm.common_dit
+import comfy.quant_ops
 import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
+
+
+def _is_inference_fastpath() -> bool:
+    return not comfy.model_management.in_training and not torch.is_grad_enabled()
+
+
+def _can_use_ck_rms_adaln(x: torch.Tensor) -> bool:
+    return (
+        _is_inference_fastpath()
+        and os.environ.get("COMFY_DISABLE_KREA2_FUSED_OPS") != "1"
+        and x.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and hasattr(comfy.quant_ops.ck, "rms_adaln")
+    )
+
+
+def _can_use_ck_rms_rope1(x: torch.Tensor, freqs: Optional[torch.Tensor]) -> bool:
+    return (
+        _is_inference_fastpath()
+        and os.environ.get("COMFY_DISABLE_KREA2_FUSED_OPS") != "1"
+        and freqs is not None
+        and freqs.ndim == 6
+        and x.is_cuda
+        and freqs.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and hasattr(comfy.quant_ops.ck, "rms_rope1")
+    )
+
+
+def modulated_rms_norm(x: torch.Tensor, norm: "RMSNorm", scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+    if not _can_use_ck_rms_adaln(x):
+        return (1 + scale) * norm(x) + shift
+    # Krea2 RMSNorm uses (1 + norm.scale); fold with AdaLN (1 + scale) into ck.rms_adaln's (1 + folded_scale).
+    norm_scale = comfy.model_management.cast_to(norm.scale, dtype=torch.float32, device=x.device)
+    folded_scale = ((norm_scale + 1.0) * (scale.float() + 1.0) - 1.0).to(x.dtype)
+    return comfy.quant_ops.ck.rms_adaln(x, folded_scale, shift, norm.eps)
+
+
+def gated_residual(x: torch.Tensor, y: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    if not _is_inference_fastpath():
+        return torch.addcmul(x, y, gate)
+    return x.addcmul_(y, gate)
 
 
 class RMSNorm(nn.Module):
@@ -51,11 +95,17 @@ class SwiGLU(nn.Module):
         super().__init__()
         mlpdim = int(2 * features / 3) * multiplier
         mlpdim = multiple * ((mlpdim + multiple - 1) // multiple)
+        self.mlpdim = mlpdim
         self.gate = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.up = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
+        self.combined_gate_up = comfy.ops.CombinedLinear((self.gate, self.up))
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
+        combined = self.combined_gate_up.forward(x)
+        if combined is not NotImplemented:
+            gate, up = combined.split(self.mlpdim, dim=-1)
+            return self.down(F.silu(gate).mul_(up))
         return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
 
 
@@ -67,43 +117,64 @@ class Attention(nn.Module):
         self.heads = heads
         self.kvheads = kvheads if kvheads is not None else heads
         self.headdim = dim // self.heads
-        self.wq = operations.Linear(dim, self.headdim * self.heads, bias=bias, device=device, dtype=dtype)
-        self.wk = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
-        self.wv = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
+        self._q_dim = self.headdim * self.heads
+        self._kv_dim = self.headdim * self.kvheads
+        self._dim = dim
+        self.wq = operations.Linear(dim, self._q_dim, bias=bias, device=device, dtype=dtype)
+        self.wk = operations.Linear(dim, self._kv_dim, bias=bias, device=device, dtype=dtype)
+        self.wv = operations.Linear(dim, self._kv_dim, bias=bias, device=device, dtype=dtype)
         self.gate = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
+        self.combined_qkvg = comfy.ops.CombinedLinear((self.wq, self.wk, self.wv, self.gate))
         self.qknorm = QKNorm(self.headdim, device=device, dtype=dtype, operations=operations)
         self.wo = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
+        has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
-        q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
-        k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
-        v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
-        q, k = self.qknorm(q, k)
+        qkvg = self.combined_qkvg.forward(x)
+        if qkvg is not NotImplemented:
+            q, k, v, gate = qkvg.split((self._q_dim, self._kv_dim, self._kv_dim, self._dim), dim=-1)
+        else:
+            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        b, seq_len, _ = q.shape
+        q = q.view(b, seq_len, self.heads, self.headdim).transpose(1, 2)
+        k = k.view(b, seq_len, self.kvheads, self.headdim).transpose(1, 2)
+        v = v.view(b, seq_len, self.kvheads, self.headdim).transpose(1, 2)
 
-        if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
-            for p in transformer_patches["attn1_patch"]:
-                out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
-                q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
-                freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
+        if not has_attn1_patch and _can_use_ck_rms_rope1(q, freqs):
+            q_w = (comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=torch.float32, device=q.device) + 1.0).to(q.dtype)
+            k_w = (comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=torch.float32, device=k.device) + 1.0).to(k.dtype)
+            q = comfy.quant_ops.ck.rms_rope1(q, freqs, q_w, self.qknorm.qnorm.eps)
+            k = comfy.quant_ops.ck.rms_rope1(k, freqs, k_w, self.qknorm.knorm.eps)
+        else:
+            q, k = self.qknorm(q, k)
 
-        if freqs is not None:
-            q, k = apply_rope(q, k, freqs)
-        if self.kvheads != self.heads:
-            rep = self.heads // self.kvheads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+            if has_attn1_patch:
+                for p in transformer_patches["attn1_patch"]:
+                    out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
+                    q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
+                    freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
+
+            if freqs is not None:
+                q, k = apply_rope(q, k, freqs)
+
+        enable_gqa = k.shape[1] != q.shape[1]
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
+                                         enable_gqa=enable_gqa,
                                          preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+        del q, k, v
 
         if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
 
-        return self.wo(out * F.sigmoid(gate))
+        if not _is_inference_fastpath():
+            out = out * F.sigmoid(gate)
+        else:
+            out = gate.sigmoid_().mul_(out)
+        return self.wo(out)
 
 
 class SimpleModulation(nn.Module):
@@ -192,29 +263,61 @@ class SingleStreamBlock(nn.Module):
             postshift = postshift[:bs]
             postgate = postgate[:bs]
 
-            pre = self.prenorm(x)
-            pre[:, :timestep_zero_index].mul_(1 + prescale).add_(preshift)
-            pre[:, timestep_zero_index:].mul_(1 + ref_prescale).add_(ref_preshift)
+            if _can_use_ck_rms_adaln(x):
+                pre = torch.cat((
+                    modulated_rms_norm(x[:, :timestep_zero_index], self.prenorm, prescale, preshift),
+                    modulated_rms_norm(x[:, timestep_zero_index:], self.prenorm, ref_prescale, ref_preshift),
+                ), dim=1)
+            else:
+                pre = self.prenorm(x)
+                pre[:, :timestep_zero_index].mul_(1 + prescale).add_(preshift)
+                pre[:, timestep_zero_index:].mul_(1 + ref_prescale).add_(ref_preshift)
             attn = self.attn(pre, freqs, mask, transformer_options=transformer_options)
             del pre
-            attn[:, :timestep_zero_index].mul_(pregate)
-            attn[:, timestep_zero_index:].mul_(ref_pregate)
-            x = x + attn
+            if not _is_inference_fastpath():
+                attn = torch.cat((
+                    attn[:, :timestep_zero_index] * pregate,
+                    attn[:, timestep_zero_index:] * ref_pregate,
+                ), dim=1)
+                x = x + attn
+            else:
+                x[:, :timestep_zero_index].addcmul_(attn[:, :timestep_zero_index], pregate)
+                x[:, timestep_zero_index:].addcmul_(attn[:, timestep_zero_index:], ref_pregate)
             del attn
 
-            post = self.postnorm(x)
-            post[:, :timestep_zero_index].mul_(1 + postscale).add_(postshift)
-            post[:, timestep_zero_index:].mul_(1 + ref_postscale).add_(ref_postshift)
+            if _can_use_ck_rms_adaln(x):
+                post = torch.cat((
+                    modulated_rms_norm(x[:, :timestep_zero_index], self.postnorm, postscale, postshift),
+                    modulated_rms_norm(x[:, timestep_zero_index:], self.postnorm, ref_postscale, ref_postshift),
+                ), dim=1)
+            else:
+                post = self.postnorm(x)
+                post[:, :timestep_zero_index].mul_(1 + postscale).add_(postshift)
+                post[:, timestep_zero_index:].mul_(1 + ref_postscale).add_(ref_postshift)
             mlp = self.mlp(post)
             del post
-            mlp[:, :timestep_zero_index].mul_(postgate)
-            mlp[:, timestep_zero_index:].mul_(ref_postgate)
-            x = x + mlp
+            if not _is_inference_fastpath():
+                mlp = torch.cat((
+                    mlp[:, :timestep_zero_index] * postgate,
+                    mlp[:, timestep_zero_index:] * ref_postgate,
+                ), dim=1)
+                x = x + mlp
+            else:
+                x[:, :timestep_zero_index].addcmul_(mlp[:, :timestep_zero_index], postgate)
+                x[:, timestep_zero_index:].addcmul_(mlp[:, timestep_zero_index:], ref_postgate)
             del mlp
             return x
 
-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
+        pre = modulated_rms_norm(x, self.prenorm, prescale, preshift)
+        attn = self.attn(pre, freqs, mask, transformer_options=transformer_options)
+        del pre
+        x = gated_residual(x, attn, pregate)
+        del attn
+        post = modulated_rms_norm(x, self.postnorm, postscale, postshift)
+        mlp = self.mlp(post)
+        del post
+        x = gated_residual(x, mlp, postgate)
+        del mlp
         return x
 
 
@@ -227,7 +330,7 @@ class LastLayer(nn.Module):
 
     def forward(self, x, tvec):
         scale, shift = self.modulation(tvec)
-        x = (1 + scale) * self.norm(x) + shift
+        x = modulated_rms_norm(x, self.norm, scale, shift)
         return self.linear(x)
 
 
@@ -274,6 +377,38 @@ class SingleStreamDiT(nn.Module):
             nn.GELU(approximate="tanh"),
             operations.Linear(features, features * 6, device=device, dtype=dtype),
         )
+        self._text_embed_cache = []
+
+    def clear_text_embedder_cache(self):
+        self._text_embed_cache.clear()
+
+    def _run_text_fusion(self, context, transformer_options):
+        # txtfusion (655 MiB) + txtmlp (51 MiB) are timestep-independent; cache up to 2 exact entries
+        # (cond/uncond) across denoising steps so offloaded adapter weights transfer at most once per generation.
+        if (not _is_inference_fastpath()
+                or os.environ.get("COMFY_DISABLE_KREA2_TEXT_CACHE") == "1"
+                or transformer_options.get("patches_replace")
+                or transformer_options.get("patches")
+                or any(
+                    getattr(m, "weight_function", ()) or getattr(m, "bias_function", ()) or "forward" in m.__dict__
+                    for mod in (self.txtfusion, self.txtmlp)
+                    for m in mod.modules()
+                )):
+            return self.txtmlp(self.txtfusion(context, mask=None, transformer_options=transformer_options))
+
+        for idx, (c_ctx, c_out) in enumerate(self._text_embed_cache):
+            if (c_ctx.shape == context.shape and c_ctx.dtype == context.dtype and c_ctx.device == context.device
+                    and torch.equal(c_ctx, context)):
+                if idx != 0:
+                    self._text_embed_cache.insert(0, self._text_embed_cache.pop(idx))
+                return c_out
+
+        out = self.txtmlp(self.txtfusion(context, mask=None, transformer_options=transformer_options))
+        entry = (context.detach().clone(), out.detach())
+        self._text_embed_cache.insert(0, entry)
+        if len(self._text_embed_cache) > 2:
+            self._text_embed_cache.pop()
+        return out
 
     def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
@@ -338,8 +473,7 @@ class SingleStreamDiT(nn.Module):
             t0 = self.tmlp(timestep_embedding(torch.zeros_like(timesteps), self.tdim).unsqueeze(1).to(img.dtype))
             tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
-        context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
-        context = self.txtmlp(context)
+        context = self._run_text_fusion(context, transformer_options)
 
         txtlen = context.shape[1]
         device = context.device

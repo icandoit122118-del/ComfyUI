@@ -710,8 +710,10 @@ def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, 
     b = q.shape[0]
     if skip_reshape:
         q, k, v = map(lambda t: t.transpose(1, 2), (q, k, v))
+        if kwargs.get("enable_gqa", False):
+            k, v = comfy.ops.repeat_kv_for_gqa(k, v, q.shape[-2], -2)
     else:
-        q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head)
+        q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head, kwargs.get("enable_gqa", False))
     out = comfy_kitchen.sol_attn(q, k, v, tau=tau, scale=kwargs.get("scale"),
                                  topk_ratio=spark_topk_ratio, key_order_from=0 if spark_topk_ratio else None)
     if skip_output_reshape:

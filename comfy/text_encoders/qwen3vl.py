@@ -51,18 +51,24 @@ class Qwen3VLVisionModel(Qwen35VisionModel):
 
 class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
     model_type = "qwen3vl_8b"
+    has_visual = True
 
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
         config = QWEN3VL_CONFIGS[self.model_type](**config_dict)
         self.num_layers = config.num_hidden_layers
         self.model = Llama2_(config, device=device, dtype=dtype, ops=operations)
-        vision_config = {**QWEN3VL_VISION_COMMON, **QWEN3VL_VISION[self.model_type], "out_hidden_size": config.hidden_size}
-        self.visual = Qwen3VLVisionModel(vision_config, device=device, dtype=dtype, ops=operations)
+        if self.has_visual:
+            vision_config = {**QWEN3VL_VISION_COMMON, **QWEN3VL_VISION[self.model_type], "out_hidden_size": config.hidden_size}
+            self.visual = Qwen3VLVisionModel(vision_config, device=device, dtype=dtype, ops=operations)
+        else:
+            self.visual = None
         self.dtype = dtype
 
     def preprocess_embed(self, embed, device):
         if embed["type"] == "image":
+            if self.visual is None:
+                raise RuntimeError("Qwen3-VL vision tower is disabled (set COMFY_KREA2_KEEP_VISUAL=1 to enable multimodal inputs)")
             # Qwen3-VL normalizes to [-1, 1] (mean/std 0.5), unlike Qwen2.5-VL's CLIP normalization.
             image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
             merged, deepstack = self.visual(image.to(device, dtype=comfy.model_management.text_encoder_compute_dtype(device)), grid)
@@ -115,10 +121,11 @@ class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
         )
 
 
-def _make_qwen3vl_model(model_type, base):
+def _make_qwen3vl_model(model_type, base, visual=True):
     class Qwen3VL_(base):
         pass
     Qwen3VL_.model_type = model_type
+    Qwen3VL_.has_visual = visual
     return Qwen3VL_
 
 
@@ -126,10 +133,10 @@ class Qwen3VLClipModel(sd1_clip.SDClipModel):
     model_class = Qwen3VL
     penalize_prompt = False  # True: the repetition penalty also counts the prompt tokens, as transformers does
 
-    def __init__(self, device="cpu", layer="hidden", layer_idx=-1, dtype=None, attention_mask=True, model_options={}, model_type="qwen3vl_8b"):
+    def __init__(self, device="cpu", layer="hidden", layer_idx=-1, dtype=None, attention_mask=True, model_options={}, model_type="qwen3vl_8b", visual=True):
         super().__init__(device=device, layer=layer, layer_idx=layer_idx, textmodel_json_config={},
                          dtype=dtype, special_tokens={"pad": 151643}, layer_norm_hidden_state=False,
-                         model_class=_make_qwen3vl_model(model_type, self.model_class), enable_attention_masks=attention_mask,
+                         model_class=_make_qwen3vl_model(model_type, self.model_class, visual=visual), enable_attention_masks=attention_mask,
                          return_attention_masks=attention_mask, model_options=model_options)
 
     def generate(self, tokens, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed, presence_penalty=0.0, mtp=True):

@@ -39,6 +39,7 @@ import comfy.utils
 import comfy.checkpoint_convert
 import comfy.ops
 import comfy.model_prefetch
+import comfy.quant_ops
 import comfy.storage
 
 from . import clip_vision
@@ -915,7 +916,15 @@ class VAE:
                     self.first_stage_model = comfy.ldm.wan.vae.WanVAE(**ddconfig)
                     self.working_dtypes = [torch.bfloat16, torch.float16, torch.float32]
                     self.memory_used_encode = lambda shape, dtype: (1500 if shape[2]<=4 else 6000) * shape[3] * shape[4] * model_management.dtype_size(dtype)
-                    self.memory_used_decode = lambda shape, dtype: (2200 if shape[2]<=4 else 7000) * shape[3] * shape[4] * (8*8) * model_management.dtype_size(dtype)
+                    def wan21_decode_memory(shape, dtype):
+                        if (shape[2] == 1
+                                and os.environ.get("COMFY_DISABLE_WAN_VAE_STILL_ESTIMATE") != "1"
+                                and torch.version.hip is not None
+                                and not torch.backends.cudnn.enabled
+                                and hasattr(comfy.quant_ops.ck, "fp16_conv3d")):
+                            return 750 * shape[3] * shape[4] * (8 * 8) * model_management.dtype_size(dtype) + 280 * 1024 * 1024
+                        return (2200 if shape[2] <= 4 else 7000) * shape[3] * shape[4] * (8 * 8) * model_management.dtype_size(dtype)
+                    self.memory_used_decode = wan21_decode_memory
 
 
             # Hunyuan 3d v2 2.0 & 2.1
@@ -2133,9 +2142,13 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
                 clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
                 clip_target.clip = comfy.text_encoders.boogu.te(**llama_detect(clip_data))
                 clip_target.tokenizer = comfy.text_encoders.boogu.BooguTokenizer
-            elif clip_type == CLIPType.KREA2 and te_model == TEModel.QWEN3VL_4B:  # Krea2: full Qwen3-VL-4B (12-layer tap for conditioning + multimodal generate).
+            elif clip_type == CLIPType.KREA2 and te_model == TEModel.QWEN3VL_4B:  # Krea2: Qwen3-VL-4B 12-layer tap for conditioning.
                 clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
-                clip_target.clip = comfy.text_encoders.krea2.te(**llama_detect(clip_data))
+                keep_visual = os.environ.get("COMFY_KREA2_KEEP_VISUAL") == "1"
+                if not keep_visual:
+                    for k in [k for k in clip_data[0] if k.startswith("visual.")]:
+                        clip_data[0].pop(k, None)
+                clip_target.clip = comfy.text_encoders.krea2.te(**llama_detect(clip_data), visual=keep_visual)
                 clip_target.tokenizer = comfy.text_encoders.krea2.Krea2Tokenizer
             elif clip_type == CLIPType.FLUX3 and te_model == TEModel.QWEN3VL_4B:  # FLUX.3: Qwen3-VL-4B text only, 8-layer tap -> 20480.
                 clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})

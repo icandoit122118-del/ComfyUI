@@ -935,6 +935,18 @@ class ModelPatcher:
         if key not in self.patches and not force_cast:
             return weight
 
+        if isinstance(weight, QuantizedTensor):
+            scale = getattr(weight._params, "scale", None)
+            q_shared = weight._qdata.untyped_storage().size() > weight._qdata.numel() * weight._qdata.element_size()
+            s_shared = (scale is not None
+                        and scale.untyped_storage().size() > scale.numel() * scale.element_size())
+            if (q_shared or s_shared) and "." in key:
+                parent_key = key.rsplit(".", 1)[0]
+                mod = comfy.utils.get_attr(self.model, parent_key)
+                combined = getattr(mod, "_combined_linear", None)
+                if combined is not None:
+                    combined.unprepare_resident(clone_slices=True)
+                    weight, set_func, convert_func = get_key_weight(self.model, key)
         if isinstance(weight, QuantizedTensor) and getattr(weight._params, "tiled", False):
             weight = self._untile_int8_tensor(weight)
             comfy.utils.set_attr_param(self.model, key, weight)
@@ -1034,12 +1046,11 @@ class ModelPatcher:
 
     def _non_dynamic_load_priority(self, n, m, module_mem):
         # Load active transformer layers before large host-row-capable embeddings,
-        # auxiliary vision towers, and timestep-independent text embedders.
+        # auxiliary vision towers, and timestep-independent text embedders/adapters.
         if self._is_host_row_embedding(n, m, module_mem):
             return 0
-        if n == "visual" or n.startswith("visual.") or ".visual." in n:
-            return 0
-        if n == "text_embedder" or n.startswith("text_embedder.") or ".text_embedder." in n:
+        parts = n.split(".")
+        if any(p in ("visual", "text_embedder", "txtfusion", "txtmlp") for p in parts):
             return 0
         return 1
 
@@ -1064,14 +1075,21 @@ class ModelPatcher:
             m.weight = torch.nn.Parameter(cls._untile_int8_tensor(w), requires_grad=False)
 
     def _optimize_resident_modules(self, device_to):
-        if not comfy.model_management.is_device_cuda(device_to):
+        if not comfy.model_management.is_device_cuda(device_to) or not comfy.model_management.is_amd():
             return
-        if (not comfy.model_management.is_amd()
-                or os.environ.get("COMFY_DISABLE_HIP_INT8_TILED") == "1"
+        if os.environ.get("COMFY_DISABLE_RESIDENT_COMBINED_LINEAR") != "1":
+            for m in self.model.modules():
+                for v in list(m.__dict__.values()):
+                    if isinstance(v, comfy.ops.CombinedLinear):
+                        v.prepare_resident(device_to)
+        if (os.environ.get("COMFY_DISABLE_HIP_INT8_TILED") == "1"
                 or not hasattr(self.model, "diffusion_model")):
             return
         for m in self.model.modules():
             if not isinstance(m, comfy.ops.MixedPrecisionOp):
+                continue
+            combined = getattr(m, "_combined_linear", None)
+            if combined is not None and getattr(combined, "_resident_weight", None) is not None:
                 continue
             if (getattr(m, "comfy_gemv_optimized", False)
                     or getattr(m, "_full_precision_mm", False)
@@ -1096,6 +1114,9 @@ class ModelPatcher:
                 if clr_cache is not None:
                     clr_cache()
             if untile:
+                for v in list(m.__dict__.values()):
+                    if isinstance(v, comfy.ops.CombinedLinear):
+                        v.unprepare_resident(clone_slices=True)
                 self._untile_resident_int8_module(m)
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
