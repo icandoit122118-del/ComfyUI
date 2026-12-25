@@ -39,7 +39,8 @@ class ResConv(nn.Module):
         self.relu = nn.LeakyReLU(0.2, True)
 
     def forward(self, x):
-        return self.relu(torch.addcmul(x, self.conv(x), self.beta))
+        beta = self.beta if (self.beta.device == x.device and self.beta.dtype == x.dtype) else self.beta.to(device=x.device, dtype=x.dtype)
+        return self.relu(torch.addcmul(x, self.conv(x), beta))
 
 
 class IFBlock(nn.Module):
@@ -78,7 +79,7 @@ class IFNet(nn.Module):
         return 300 * shape[1] * shape[2] * dtype.itemsize
 
     def _build_warp_grids(self, H, W, device):
-        if (H, W) in self._warp_grids:
+        if (H, W) in self._warp_grids and self._warp_grids[(H, W)][0].device == device:
             return
         self._warp_grids = {}  # clear old resolution grids to prevent memory leaks
         grid_y, grid_x = torch.meshgrid(
